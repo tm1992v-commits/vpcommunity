@@ -17,6 +17,96 @@
 #include "utils/bulb.h"
 
 #include "parts/light.h" // Light States submenu (light state update)
+#include "core/VPApp.h" // Export 2D menu: application folder
+
+#include <atomic>
+#include <cstdlib>
+#include <fstream>
+#include <mutex>
+#include <thread>
+#include <nlohmann/json.hpp>
+
+// Export 2D menu (private 2D export experiment, not upstream VPX): each step bakes the saved table in a separate VPX
+// process (the editor stays open), in the folder '<table>_2d_lavoro'; 'Check & Export' writes '<table>_2d'.
+namespace Export2DMenu
+{
+static std::atomic<bool> s_running { false };
+static std::mutex s_mutex;
+static string s_status;
+static string s_pending; // step waiting for the table save to end
+
+static string StepLabel(const string& step)
+{
+   return step == "fondo" ? "static table"s : step == "palette" ? "flippers"s : step == "luci" ? "lights"s : step == "pezzi" ? "moving parts"s : step == "palla" ? "ball"s : step == "tutti" ? "all steps"s : "check & export"s;
+}
+
+static string Quote(const std::filesystem::path& p)
+{
+   string o = "'";
+   for (const char c : PathToUTF8(p))
+      o += c == '\'' ? "'\\''"s : string(1, c);
+   return o + "'";
+}
+
+static void Launch(const std::filesystem::path& tablePath, const string& step)
+{
+   const std::filesystem::path work = tablePath.parent_path() / (tablePath.stem().string() + "_2d_lavoro");
+   const std::filesystem::path root = g_app->m_fileLocator.GetAppPath(FileLocator::AppSubFolder::Root);
+   std::filesystem::path exe = root / "VPinballX_BGFX";
+   std::error_code ec;
+#ifdef __linux__
+   if (const std::filesystem::path self = std::filesystem::read_symlink("/proc/self/exe", ec); !ec)
+      exe = self;
+#endif
+   const std::filesystem::path prefs = root / "export2d";
+   std::filesystem::create_directories(work, ec);
+   const std::filesystem::path log = work / ("vpx_" + step + ".log");
+   const string cmd = "cd " + Quote(exe.parent_path()) + " && VPX_EXPORT2D=" + Quote(work) + " VPX_EXPORT2D_PASSO=" + step + " timeout 1800 " + Quote(exe) + " -PrefPath "
+      + Quote(prefs) + "/ -Ini " + Quote(prefs / "cabinet.ini") + " -Play " + Quote(tablePath) + " > " + Quote(log) + " 2>&1";
+   s_running = true;
+   {
+      std::lock_guard lock(s_mutex);
+      s_status = "Running: " + StepLabel(step) + "...";
+   }
+   PLOGI << "Export 2D menu: " << cmd;
+   std::thread([cmd, work, log, step, tablePath]()
+      {
+         (void)std::system(cmd.c_str());
+         std::ifstream f(log);
+         const string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+         string res;
+         if (step == "esporta")
+         {
+            if (text.find("final 2D folder written") != string::npos)
+               res = "Exported to " + tablePath.stem().string() + "_2d";
+            else
+            {
+               res = "Error, see " + PathToUTF8(log.filename());
+               try
+               {
+                  std::ifstream cf(work / "controllo.json");
+                  const nlohmann::json c = nlohmann::json::parse(cf);
+                  if (!c.value("ok", false))
+                  {
+                     res = "To redo:";
+                     for (const auto& p : c["da_rifare"])
+                        res += " " + StepLabel(p.get<string>()) + ",";
+                     res.pop_back();
+                  }
+               }
+               catch (const std::exception&) { }
+            }
+         }
+         else
+            res = text.find("asset register updated") != string::npos ? "Done: " + StepLabel(step) : "Error, see " + PathToUTF8(log.filename());
+         {
+            std::lock_guard lock(s_mutex);
+            s_status = res;
+         }
+         s_running = false;
+      }).detach();
+}
+}
 
 namespace VPX::EditorUI
 {
@@ -353,6 +443,35 @@ void EditorChrome::RenderMenuBar()
          if (ImGui::MenuItem(ICON_LC_EYE " Inspect Renderer..."))
             editor.m_inspectionModal.Show();
          ImGui::EndMenu();
+      }
+      if (!editor.IsInspectMode() && ImGui::BeginMenu("Export 2D"))
+      {
+         PinTable* const table = editor.m_table->m_liveBaseTable ? editor.m_table->m_liveBaseTable : editor.m_table;
+         const bool canRun = !Export2DMenu::s_running && Export2DMenu::s_pending.empty() && !table->m_filename.empty();
+         static const char* const steps[][2] = { { "fondo", "Bake static table" }, { "palette", "Bake flippers" }, { "luci", "Bake lights" },
+            { "pezzi", "Bake moving parts" }, { "palla", "Bake ball" }, { "tutti", "Bake all steps" }, { "esporta", "Check && Export 2D" } };
+         for (const auto& st : steps)
+         {
+            if (string(st[0]) == "tutti" || string(st[0]) == "esporta")
+               ImGui::Separator();
+            if (ImGui::MenuItem(st[1], nullptr, false, canRun))
+            {
+               editor.SaveTable(); // the steps read the saved file
+               Export2DMenu::s_pending = st[0];
+            }
+         }
+         ImGui::Separator();
+         {
+            std::lock_guard lock(Export2DMenu::s_mutex);
+            ImGui::TextDisabled("%s", table->m_filename.empty() ? "Save the table first" : Export2DMenu::s_status.empty() ? "Steps can be redone one by one" : Export2DMenu::s_status.c_str());
+         }
+         ImGui::EndMenu();
+      }
+      if (!Export2DMenu::s_pending.empty() && !editor.IsSaveInProgress())
+      {
+         PinTable* const table = editor.m_table->m_liveBaseTable ? editor.m_table->m_liveBaseTable : editor.m_table;
+         Export2DMenu::Launch(table->m_filename, Export2DMenu::s_pending);
+         Export2DMenu::s_pending.clear();
       }
       if (ImGui::BeginMenu("View"))
       {
