@@ -17,6 +17,9 @@ namespace Export2D
    bool IsEnabled();
    const std::filesystem::path& GetOutputFolder();
 
+   // Fingerprints of the parts for the asset register, taken at the start of the session before the script runs
+   void SnapshotFingerprints(class PinTable* table);
+
    // Called from the logic thread when the static prepass accumulation is complete
    void RequestCapture(RenderDevice* rd, RenderTarget* staticPrepass, const ModelViewProj& mvp);
 

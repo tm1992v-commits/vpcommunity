@@ -109,17 +109,8 @@ static PinTable* DesignTable()
 
 // Fingerprint of a part = its data as written in the .vpx + the original data of the images and materials it names.
 // A name found by mistake inside other data only adds data to the fingerprint (a redo too many, never one missing).
-static string PartFingerprint(const string& name)
+static string ComputeFingerprint(PinTable* table, IEditable* part)
 {
-   PinTable* const table = DesignTable();
-   if (!table)
-      return {};
-   IEditable* part = nullptr;
-   for (IEditable* p : table->GetParts())
-      if (p->GetName() == name)
-         part = p;
-   if (!part)
-      return {};
    InMemStream stream;
    BiffWriter writer(&stream, nullptr);
    part->Save(writer, false);
@@ -142,11 +133,30 @@ static string PartFingerprint(const string& name)
    return HexId(h);
 }
 
-static string ScriptFingerprint()
+// Taken before the script starts (it changes timers, lights, decorations...): the table as it is in the file
+static std::map<string, string> s_startFingerprints;
+static string s_startScript;
+
+void SnapshotFingerprints(PinTable* table)
 {
-   const PinTable* const table = DesignTable();
-   return table ? HexId(Fnv(table->m_script_text.data(), table->m_script_text.size())) : string();
+   if (!IsEnabled() || !table)
+      return;
+   PinTable* const design = table->m_liveBaseTable ? table->m_liveBaseTable : table;
+   s_startFingerprints.clear();
+   for (IEditable* part : design->GetParts())
+      if (part->GetItemType() != eItemTimer) // timers draw nothing
+         s_startFingerprints[part->GetName()] = ComputeFingerprint(design, part);
+   s_startScript = HexId(Fnv(design->m_script_text.data(), design->m_script_text.size()));
+   PLOGI << "Export2D: fingerprints of " << s_startFingerprints.size() << " parts taken before the script starts";
 }
+
+static string PartFingerprint(const string& name)
+{
+   const auto it = s_startFingerprints.find(name);
+   return it != s_startFingerprints.end() ? it->second : string();
+}
+
+static string ScriptFingerprint() { return s_startScript; }
 
 #if defined(ENABLE_BGFX)
 static uint32_t BytesPerPixel(bgfx::TextureFormat::Enum f)
@@ -601,7 +611,8 @@ static void UpdateRegister()
    {
       nlohmann::json& sec = section("fondo");
       for (IEditable* part : g_pplayer->m_ptable->GetParts())
-         add(sec, part->GetName());
+         if (part->GetItemType() != eItemTimer)
+            add(sec, part->GetName());
    }
    if (s_sphase == SPhase::Done)
       for (const auto& [passo, json] : s_spritesJson)
@@ -687,7 +698,7 @@ static bool CheckRegister()
    // Objects added to the table after the steps
    if (hasSteps && reg["passi"].contains("fondo") && reg["passi"]["fondo"].contains("oggetti"))
       for (IEditable* part : g_pplayer->m_ptable->GetParts())
-         if (const string name = part->GetName(); !reg["passi"]["fondo"]["oggetti"].contains(name))
+         if (const string name = part->GetName(); part->GetItemType() != eItemTimer && !reg["passi"]["fondo"]["oggetti"].contains(name))
          {
             why("fondo", "nuovo: " + name);
             const ItemTypeEnum t = part->GetItemType();

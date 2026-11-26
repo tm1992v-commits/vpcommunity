@@ -3,6 +3,7 @@
 #include "core/stdafx.h"
 #include "renderer/RenderView.h"
 #include "renderer/Play2D.h"
+#include "renderer/Export2D.h"
 
 #include <iomanip>
 #ifdef __EMSCRIPTEN__
@@ -510,6 +511,7 @@ void Player::InitTableSession(const bool isInitial)
    if (!isInitial)
       m_loadProgress->SetProgress("Starting Table Session..."s, 0.f);
 
+   Export2D::SnapshotFingerprints(m_ptable); // asset register of the 2D export: the table as in the file
    PLOGI << "Compiling script"; // For profiling
 
    // make sure the load directory is the active directory

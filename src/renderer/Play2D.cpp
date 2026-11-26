@@ -54,6 +54,18 @@ static int s_litCount = 0, s_logFrame = 0;
 // VPX sorts the draw commands of a pass: ours are all 'transparent' with a decreasing depth, which keeps the submission order
 static float s_order = 0.f;
 static float NextDepth() { return s_order -= 1.f; }
+// Ball cover: where the static table is in front of a ball, a small patch of the table is drawn over it. Exact per pixel
+// (baked distance of the table from the camera vs ray / sphere hit), computed on the CPU only in the ball rectangle.
+static vector<float> s_dist;                  // distanza.bin: distance of each baked pixel from the camera (rows from the top)
+static std::shared_ptr<BaseTexture> s_fondoCpu; // fondo.png as RGBA8, for the patch colors
+static float s_cam[3] = { 0.f, 0.f, 0.f }, s_invVP[16] = {}, s_zNear = -1.f;
+static constexpr int PATCH = 128;
+struct Cover
+{
+   std::shared_ptr<BaseTexture> tex;
+   vector<uint8_t> pixels;
+};
+static vector<Cover> s_covers; // one per ball (draws are recorded, so each ball needs its own texture)
 static vector<Flasher*> s_flashers; // Drawn live: textured quads with the image the script gives them (DMD digits, flasher effects)
 
 static void LoadLayer(Layer& l, const std::filesystem::path& p)
@@ -89,6 +101,29 @@ bool IsReady(PinTable* table)
             std::ifstream f(folder / "play2d.json");
             const nlohmann::json j = nlohmann::json::parse(f);
             s_soglia = j.value("soglia_sopra", s_soglia);
+            if (j.contains("camera") && j.contains("inv_vp") && j["inv_vp"].size() == 16 && std::filesystem::exists(folder / "distanza.bin"))
+            {
+               for (int k = 0; k < 3; k++)
+                  s_cam[k] = j["camera"][k].get<float>();
+               for (int k = 0; k < 16; k++)
+                  s_invVP[k] = j["inv_vp"][k].get<float>();
+               s_zNear = j.value("z_vicino", -1.f);
+               const int w = j.value("larghezza", 0), h = j.value("altezza", 0);
+               s_dist.resize((size_t)w * h);
+               std::ifstream df(folder / "distanza.bin", std::ios::binary);
+               df.read(reinterpret_cast<char*>(s_dist.data()), s_dist.size() * sizeof(float));
+               s_fondoCpu = BaseTexture::CreateFromFile(folder / "fondo.png");
+               if (s_fondoCpu && s_fondoCpu->m_format != BaseTexture::SRGBA && s_fondoCpu->m_format != BaseTexture::RGBA)
+                  s_fondoCpu = s_fondoCpu->Convert(BaseTexture::SRGBA);
+               if (!df || !s_fondoCpu || (int)s_fondoCpu->width() != w || (int)s_fondoCpu->height() != h)
+               {
+                  PLOGE << "Play2D: distanza.bin / fondo.png not usable, ball cover off";
+                  s_dist.clear();
+                  s_fondoCpu = nullptr;
+               }
+               else
+                  PLOGI << "Play2D: exact ball cover on (per pixel)";
+            }
             s_bakedW = j.value("larghezza", 1.f);
             s_bakedH = j.value("altezza", 1.f);
             if (j.contains("parti"))
@@ -126,6 +161,12 @@ bool IsReady(PinTable* table)
 
 void Release()
 {
+   for (Cover& c : s_covers)
+      if (c.tex && g_pplayer && g_pplayer->m_renderer)
+         g_pplayer->m_renderer->m_renderDevice->m_texMan.UnloadTexture(c.tex.get());
+   s_covers.clear();
+   s_dist.clear();
+   s_fondoCpu = nullptr;
    s_parts.clear();
    s_flashers.clear();
    for (Layer* l : { &s_fondo, &s_sopra, &s_palla, &s_atlas })
@@ -183,6 +224,76 @@ static void DrawBall(RenderDevice* rd, const ModelViewProj& mvp, Ball* ball)
          return;
       }
    DrawQuad(rd, s_palla, c.x - rx, c.y - ry, c.x + rx, c.y + ry);
+}
+
+// Patch of the static table drawn over the ball where the table is in front of it (wire rails, ramps, walls, posts)
+static void DrawBallCover(RenderDevice* rd, const ModelViewProj& mvp, Ball* ball, size_t idx)
+{
+   if (s_dist.empty())
+      return;
+   const int W = (int)s_bakedW, H = (int)s_bakedH;
+   const vec3& p = ball->GetPosition();
+   const float r = ball->GetRadius();
+   Vertex3Ds c(p.x, p.y, p.z), e(p.x + r, p.y, p.z);
+   mvp.GetModelViewProj(0).MultiplyVector(c);
+   mvp.GetModelViewProj(0).MultiplyVector(e);
+   const float rx = fabsf(e.x - c.x) * 1.15f; // a little margin
+   const RenderTarget* const out = g_pplayer->m_renderer->GetPrimaryView()->GetOutput();
+   const float ry = rx * (float)out->GetWidth() / (float)out->GetHeight();
+   const int x0 = std::max(0, (int)floorf((c.x - rx + 1.f) * 0.5f * (float)W)), x1 = std::min(W, (int)ceilf((c.x + rx + 1.f) * 0.5f * (float)W));
+   const int y0 = std::max(0, (int)floorf((1.f - (c.y + ry)) * 0.5f * (float)H)), y1 = std::min(H, (int)ceilf((1.f - (c.y - ry)) * 0.5f * (float)H));
+   const int w = std::min(x1 - x0, PATCH), h = std::min(y1 - y0, PATCH);
+   if (w <= 0 || h <= 0)
+      return;
+   if (s_covers.size() <= idx)
+      s_covers.resize(idx + 1);
+   Cover& cv = s_covers[idx];
+   if (!cv.tex)
+   {
+      cv.tex = BaseTexture::Create(PATCH, PATCH, BaseTexture::SRGBA);
+      cv.pixels.assign((size_t)PATCH * PATCH * 4, 0);
+   }
+   const float oc[3] = { p.x - s_cam[0], p.y - s_cam[1], p.z - s_cam[2] };
+   const float oc2 = oc[0] * oc[0] + oc[1] * oc[1] + oc[2] * oc[2];
+   const uint8_t* const fondo = static_cast<const uint8_t*>(s_fondoCpu->data());
+   const float* const m = s_invVP; // row vector convention: [x y z 1] * m
+   bool any = false;
+   for (int y = 0; y < h; y++)
+   {
+      const float Y = 1.f - ((float)(y0 + y) + 0.5f) / (float)H * 2.f;
+      for (int x = 0; x < w; x++)
+      {
+         const float X = ((float)(x0 + x) + 0.5f) / (float)W * 2.f - 1.f;
+         float q[4];
+         for (int k = 0; k < 4; k++)
+            q[k] = X * m[k] + Y * m[4 + k] + s_zNear * m[8 + k] + m[12 + k];
+         float d[3] = { q[0] / q[3] - s_cam[0], q[1] / q[3] - s_cam[1], q[2] / q[3] - s_cam[2] };
+         const float len = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+         uint8_t* const o = &cv.pixels[((size_t)y * PATCH + x) * 4];
+         o[3] = 0;
+         if (len <= 0.f)
+            continue;
+         const float b = (oc[0] * d[0] + oc[1] * d[1] + oc[2] * d[2]) / len;
+         const float disc = b * b - (oc2 - r * r);
+         if (disc <= 0.f)
+            continue; // the ray misses the ball
+         const size_t i = (size_t)(y0 + y) * W + (x0 + x);
+         if (s_dist[i] < b - sqrtf(disc) - 0.5f) // the table is in front of the ball surface
+         {
+            memcpy(o, fondo + i * 4, 3);
+            o[3] = 255;
+            any = true;
+         }
+      }
+   }
+   if (!any)
+      return;
+   BaseTexture::Update(cv.tex, PATCH, PATCH, BaseTexture::SRGBA, cv.pixels.data());
+   rd->m_texMan.SetDirty(cv.tex.get());
+   Layer l;
+   l.sampler = rd->m_texMan.LoadTexture(cv.tex.get(), true);
+   DrawQuad(rd, l, (float)x0 / (float)W * 2.f - 1.f, 1.f - (float)(y0 + h) / (float)H * 2.f, (float)(x0 + w) / (float)W * 2.f - 1.f, 1.f - (float)y0 / (float)H * 2.f,
+      0.f, 0.f, (float)w / (float)PATCH, (float)h / (float)PATCH);
 }
 
 // Plain colored quad in clip space (no texture)
@@ -402,16 +513,32 @@ void Render(RenderView* view, bool runGameLogic)
 
    // Balls on the playfield level go under the 'sopra' layer, balls on ramps over it
    const ModelViewProj& mvp = view->GetMVP();
-   for (Ball* ball : g_pplayer->m_vball)
-      if (ball->m_d.m_visible && ball->GetPosition().z < s_soglia)
-         DrawBall(rd, mvp, ball);
-   DrawQuad(rd, s_sopra, -1.f, -1.f, 1.f, 1.f);
-   DrawLights(rd);
-   rd->SetRenderState(RenderState::SRCBLEND, RenderState::SRC_ALPHA);
-   rd->SetRenderState(RenderState::DESTBLEND, RenderState::INVSRC_ALPHA);
-   for (Ball* ball : g_pplayer->m_vball)
-      if (ball->m_d.m_visible && ball->GetPosition().z >= s_soglia)
-         DrawBall(rd, mvp, ball);
+   if (!s_dist.empty())
+   {
+      // Exact cover: each ball, then the patch of the table that is in front of it
+      size_t n = 0;
+      for (Ball* ball : g_pplayer->m_vball)
+         if (ball->m_d.m_visible)
+         {
+            DrawBall(rd, mvp, ball);
+            DrawBallCover(rd, mvp, ball, n++);
+         }
+      DrawLights(rd);
+   }
+   else
+   {
+      // Old baked folders: 'sopra' layer with a height threshold
+      for (Ball* ball : g_pplayer->m_vball)
+         if (ball->m_d.m_visible && ball->GetPosition().z < s_soglia)
+            DrawBall(rd, mvp, ball);
+      DrawQuad(rd, s_sopra, -1.f, -1.f, 1.f, 1.f);
+      DrawLights(rd);
+      rd->SetRenderState(RenderState::SRCBLEND, RenderState::SRC_ALPHA);
+      rd->SetRenderState(RenderState::DESTBLEND, RenderState::INVSRC_ALPHA);
+      for (Ball* ball : g_pplayer->m_vball)
+         if (ball->m_d.m_visible && ball->GetPosition().z >= s_soglia)
+            DrawBall(rd, mvp, ball);
+   }
 
    DrawFlashers(rd, mvp);
 
