@@ -53,7 +53,11 @@ bool IsEnabled()
       const char* const v = std::getenv("VPX_EXPORT2D");
       s_enabled = (v && *v) ? 1 : 0;
       if (s_enabled)
+      {
          s_folder = std::filesystem::path(v);
+         // The baking must not pause when the window loses the focus: VPX would stop the script timers that move decorations
+         Player::s_ignoreWndFocus = true;
+      }
    }
    return s_enabled == 1;
 }
