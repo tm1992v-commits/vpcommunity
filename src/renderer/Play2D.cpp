@@ -256,6 +256,7 @@ static void DrawBallCover(RenderDevice* rd, const ModelViewProj& mvp, Ball* ball
       cv.tex = BaseTexture::Create(PATCH, PATCH, BaseTexture::SRGBA);
       cv.pixels.assign((size_t)PATCH * PATCH * 4, 0);
    }
+   const float rc = r * 1.12f; // the ball image has a soft edge a bit outside the radius: covered too (no thin ring)
    const float oc[3] = { p.x - s_cam[0], p.y - s_cam[1], p.z - s_cam[2] };
    const float oc2 = oc[0] * oc[0] + oc[1] * oc[1] + oc[2] * oc[2];
    const uint8_t* const fondo = static_cast<const uint8_t*>(s_fondoCpu->data());
@@ -277,7 +278,7 @@ static void DrawBallCover(RenderDevice* rd, const ModelViewProj& mvp, Ball* ball
          if (len <= 0.f)
             continue;
          const float b = (oc[0] * d[0] + oc[1] * d[1] + oc[2] * d[2]) / len;
-         const float disc = b * b - (oc2 - r * r);
+         const float disc = b * b - (oc2 - rc * rc);
          if (disc <= 0.f)
             continue; // the ray misses the ball
          const size_t i = (size_t)(y0 + y) * W + (x0 + x);

@@ -4,6 +4,7 @@
 #include "RenderState.h"
 
 #include "renderer/RenderDevice.h"
+#include "renderer/Export2D.h"
 
 
 #define RENDER_STATE(name, bitpos, bitsize)                                                    \
@@ -147,7 +148,7 @@ void RenderState::Apply(RenderDevice* device)
       bgfx_state |= depth_functions[zmode];
    }
 
-   if (m_state & RENDER_STATE_MASK_ZWRITEENABLE)
+   if ((m_state & RENDER_STATE_MASK_ZWRITEENABLE) || (Export2D::ForceDepthWrite() && (m_state & RENDER_STATE_MASK_ZENABLE)))
       bgfx_state |= BGFX_STATE_WRITE_Z;
 
    const unsigned int cull = (m_state & RENDER_STATE_MASK_CULLMODE) >> RENDER_STATE_SHIFT_CULLMODE;

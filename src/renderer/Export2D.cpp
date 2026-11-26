@@ -321,6 +321,7 @@ static std::vector<uint8_t> s_sColorData, s_sDepthData;
 static uint32_t s_sReadyFrame = UINT32_MAX;
 static int s_sWidth = 0, s_sHeight = 0;
 static std::vector<float> s_prepassDepth;
+static bool s_forceDepth = false; // depth only capture of the parts at rest
 static std::map<string, string> s_spritesJson; // step -> sprite list being written (sprite_<step>.json)
 static std::map<string, int> s_spritesWritten;
 static string s_fondoId, s_visualeId;          // fingerprints of the current static prepass (depth) and view
@@ -483,6 +484,8 @@ static void BuildJobs()
       const int g = (int)s_groups.size();
       s_groups.push_back({ g_pplayer->m_ptable->GetParts()[0], {}, {} });
       s_jobs.push_back({ g_pplayer->m_ptable->GetParts()[0], "riposo"s, "riposo"s, 0, 0.f, g });
+      // Same layer again, depth only, with depth writing forced on (transparent ramps and covers too): the ball passes under them
+      s_jobs.push_back({ g_pplayer->m_ptable->GetParts()[0], "riposo"s, "riposo"s, 1, 0.f, g });
    }
    // Lights: each one alone at full intensity (all the others off), as an additive image over the static table
    if (const char* const v = std::getenv("VPX_EXPORT2D_LUCI"); Passo("luci") && !(v && *v == '0'))
@@ -962,7 +965,38 @@ static bool BakeFinal()
       point(cx, cy, d, pd);
       gl = fabs(pg[2]) < fabs(pd[2]);
    }
-   const double cam[3] = { invV[12] / invV[15], invV[13] / invV[15], invV[14] / invV[15] };
+   // Eye position: where the rays of the pixels meet (least squares). Not the view matrix translation: the cabinet
+   // view uses an off axis projection, whose eye is elsewhere
+   double cam[3];
+   {
+      double A[9] = {}, bb[3] = {};
+      for (const auto& [px, py] : { std::pair { 0, 0 }, { W - 1, 0 }, { 0, H - 1 }, { W - 1, H - 1 }, { W / 2, H / 2 } })
+      {
+         double n[3], f[3], u[3];
+         point(px, py, gl ? -1.0 : 0.0, n);
+         point(px, py, 0.5, f);
+         const double l = sqrt((f[0] - n[0]) * (f[0] - n[0]) + (f[1] - n[1]) * (f[1] - n[1]) + (f[2] - n[2]) * (f[2] - n[2]));
+         for (int k = 0; k < 3; k++)
+            u[k] = (f[k] - n[k]) / l;
+         for (int r = 0; r < 3; r++)
+            for (int c = 0; c < 3; c++)
+            {
+               const double m = (r == c ? 1.0 : 0.0) - u[r] * u[c];
+               A[r * 3 + c] += m;
+               bb[r] += m * n[c];
+            }
+      }
+      const double det = A[0] * (A[4] * A[8] - A[5] * A[7]) - A[1] * (A[3] * A[8] - A[5] * A[6]) + A[2] * (A[3] * A[7] - A[4] * A[6]);
+      for (int k = 0; k < 3; k++)
+      {
+         double M[9];
+         std::copy(A, A + 9, M);
+         for (int r = 0; r < 3; r++)
+            M[r * 3 + k] = bb[r];
+         cam[k] = (M[0] * (M[4] * M[8] - M[5] * M[7]) - M[1] * (M[3] * M[8] - M[5] * M[6]) + M[2] * (M[3] * M[7] - M[4] * M[6])) / det;
+      }
+      PLOGI << "Export2D: eye " << cam[0] << ' ' << cam[1] << ' ' << cam[2] << " (view matrix: " << invV[12] / invV[15] << ' ' << invV[13] / invV[15] << ' ' << invV[14] / invV[15] << ')';
+   }
    std::vector<float> height(N), dist(N);
    std::vector<uint8_t> empty(N);
    for (int y = 0; y < H; y++)
@@ -1024,6 +1058,34 @@ static bool BakeFinal()
          const int w = e.value("w", 0), h = e.value("h", 0);
          if (!w || !h)
             continue;
+         if (e.value("tipo", ""s) == "riposo_prof")
+         {
+            // Parts at rest in the distance map (opaque and transparent ones): the ball passes under them
+            std::vector<uint8_t> rd;
+            if (w != W || h != H || !ReadBinary(s_folder / e.value("file", ""s), rd, N * 4))
+            {
+               PLOGE << "Export2D: depth of the parts at rest missing or with a wrong size";
+               return false;
+            }
+            size_t changed = 0;
+            for (int y = 0; y < H; y++)
+               for (int x = 0; x < W; x++)
+               {
+                  const size_t i = (size_t)y * W + x;
+                  const float d = reinterpret_cast<const float*>(rd.data())[(size_t)(bottom ? H - 1 - y : y) * W + x];
+                  if (!(d < dep[i] - 1e-6f))
+                     continue;
+                  double p[3];
+                  point(x, y, gl ? d * 2.0 - 1.0 : (double)d, p);
+                  dep[i] = d;
+                  empty[i] = 0;
+                  height[i] = (float)p[2];
+                  dist[i] = (float)sqrt((p[0] - cam[0]) * (p[0] - cam[0]) + (p[1] - cam[1]) * (p[1] - cam[1]) + (p[2] - cam[2]) * (p[2] - cam[2]));
+                  changed++;
+               }
+            PLOGI << "Export2D: parts at rest in the distance map (" << changed << " pixels)";
+            continue;
+         }
          std::vector<uint8_t> raw;
          if (!ReadBinary(s_folder / e.value("file", ""s), raw, (size_t)w * h * 8))
          {
@@ -1053,7 +1115,9 @@ static bool BakeFinal()
                }
                const size_t ti = (size_t)(y0 + y) * W + (x0 + x);
                if (kind == "riposo")
+               {
                   memcpy(&rgba[ti * 4], t, 3); // never changes in the 2D game: fused in the table
+               }
                else if (kind == "luce")
                {
                   uint8_t pre[3];
@@ -1192,6 +1256,7 @@ static void FinishSprites()
       bgfx::destroy(s_sDepthTex);
    s_sColorTex = s_sDepthTex = BGFX_INVALID_HANDLE;
    s_onlyPart = nullptr;
+   s_forceDepth = false;
    s_drawn.clear();
    for (Light* light : s_lights)
       light->m_export2DIntensity = -1.f;
@@ -1201,6 +1266,8 @@ static void FinishSprites()
 }
 
 bool IsBakingSprites() { return s_onlyPart != nullptr; }
+
+bool ForceDepthWrite() { return s_forceDepth; }
 
 bool IsBakingLight() { return s_onlyPart != nullptr && s_onlyPart->GetItemType() == eItemLight; }
 
@@ -1226,6 +1293,7 @@ void BeforeRender()
       }
       const SpriteJob& job = s_jobs[s_jobIdx];
       SpriteGroup& grp = s_groups[job.group];
+      s_forceDepth = job.kind == "riposo" && job.step == 1;
       if (job.step == 0 && (job.kind == "flipper" || IsMover(job.kind)))
          ResolveGroup(grp);
       if (job.kind == "palla")
@@ -1340,6 +1408,22 @@ static bool SaveSprite(const SpriteJob& job, bool allowEmpty)
    if (w != s_width || h != s_height || s_sColorFormat != bgfx::TextureFormat::RGBA16F)
    {
       PLOGE << "Export2D: sprite buffer " << w << "x" << h << " " << FormatName(s_sColorFormat) << " does not match the static prepass, skipped";
+      return true;
+   }
+   if (job.kind == "riposo" && job.step == 1)
+   {
+      // Depth of the table with the parts at rest (D32F, whole screen, rows as fondo_profondita.bin)
+      if (s_sDepthFormat != bgfx::TextureFormat::D32F)
+      {
+         PLOGE << "Export2D: depth of the parts at rest in " << FormatName(s_sDepthFormat) << ", skipped";
+         return true;
+      }
+      const string file = "sprite/pezzi/riposo_profondita.bin";
+      WriteRaw(s_folder / file, s_sDepthData);
+      std::ostringstream e;
+      e << (s_spritesWritten["pezzi"]++ ? ",\n" : "") << "    {\"nome\": \"riposo\", \"tipo\": \"riposo_prof\", \"passo\": 1, \"valore\": 0, \"x\": 0, \"y\": 0, \"w\": " << w
+        << ", \"h\": " << h << ", \"file\": \"" << file << "\", \"byte_pixel\": 4}";
+      s_spritesJson["pezzi"] += e.str();
       return true;
    }
    const int band = g_pplayer ? (int)((float)h * RenderView::GetPlayfieldTopBand(g_pplayer->m_ptable) + 0.5f) : 0;
