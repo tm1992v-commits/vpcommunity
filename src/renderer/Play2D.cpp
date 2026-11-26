@@ -6,6 +6,8 @@
 
 #include "core/player.h"
 #include "parts/ball.h"
+#include "parts/flipper.h"
+#include "physics/hitflipper.h"
 #include "parts/pintable.h"
 #include "renderer/RenderDevice.h"
 #include "renderer/Renderer.h"
@@ -15,6 +17,7 @@
 #include <chrono>
 #include <fstream>
 #include <sstream>
+#include <nlohmann/json.hpp>
 
 namespace Play2D
 {
@@ -29,6 +32,21 @@ static PinTable* s_table = nullptr;
 static int s_state = -1; // -1 not tried, 0 missing, 1 ready
 static Layer s_fondo, s_sopra, s_palla;
 static float s_soglia = 60.f; // Height (VPU) above which a ball is drawn over the 'sopra' layer
+static Layer s_atlas;
+static float s_bakedW = 1.f, s_bakedH = 1.f; // Pixel size of the baked images (sprite rectangles are given in these pixels)
+
+// One baked frame of a moving part: its state value, where it goes on screen (baked pixels) and where it is in the atlas
+struct Frame
+{
+   float value, x, y, w, h, u0, v0, u1, v1;
+};
+struct SpritePart
+{
+   IEditable* part;
+   string kind;
+   vector<Frame> frames; // sorted by value
+};
+static vector<SpritePart> s_parts;
 
 static void LoadLayer(Layer& l, const std::filesystem::path& p)
 {
@@ -38,15 +56,6 @@ static void LoadLayer(Layer& l, const std::filesystem::path& p)
    if (l.tex)
       l.sampler = g_pplayer->m_renderer->m_renderDevice->m_texMan.LoadTexture(l.tex, true /* keep the baked 8 bits values as they are */);
    PLOGI << "Play2D: loaded " << PathToUTF8(p) << (l.sampler ? "" : " (FAILED)");
-}
-
-static float ReadJsonFloat(const string& json, const string& key, float def)
-{
-   const size_t k = json.find("\"" + key + "\"");
-   if (k == string::npos)
-      return def;
-   const size_t c = json.find(':', k);
-   return c == string::npos ? def : std::strtof(json.c_str() + c + 1, nullptr);
 }
 
 bool IsReady(PinTable* table)
@@ -63,13 +72,40 @@ bool IsReady(PinTable* table)
       const std::filesystem::path folder = tablePath.parent_path() / (tablePath.stem().string() + "_2d");
       if (std::filesystem::exists(folder / "fondo.png"))
       {
-         std::ifstream f(folder / "play2d.json");
-         std::stringstream ss;
-         ss << f.rdbuf();
-         s_soglia = ReadJsonFloat(ss.str(), "soglia_sopra", s_soglia);
          LoadLayer(s_fondo, folder / "fondo.png");
          LoadLayer(s_sopra, folder / "sopra.png");
          LoadLayer(s_palla, folder / "palla.png");
+         LoadLayer(s_atlas, folder / "atlas.png");
+         try
+         {
+            std::ifstream f(folder / "play2d.json");
+            const nlohmann::json j = nlohmann::json::parse(f);
+            s_soglia = j.value("soglia_sopra", s_soglia);
+            s_bakedW = j.value("larghezza", 1.f);
+            s_bakedH = j.value("altezza", 1.f);
+            if (j.contains("parti"))
+               for (const auto& jp : j["parti"])
+               {
+                  const string name = jp.value("nome", ""s);
+                  IEditable* found = nullptr;
+                  for (IEditable* part : table->GetParts())
+                     if (part->GetName() == name)
+                        found = part;
+                  if (!found)
+                     continue;
+                  SpritePart sp { found, jp.value("tipo", ""s), {} };
+                  for (const auto& jf : jp["fotogrammi"])
+                     sp.frames.push_back({ jf.value("valore", 0.f), jf.value("x", 0.f), jf.value("y", 0.f), jf.value("w", 0.f), jf.value("h", 0.f), jf.value("u0", 0.f),
+                        jf.value("v0", 0.f), jf.value("u1", 0.f), jf.value("v1", 0.f) });
+                  if (!sp.frames.empty())
+                     s_parts.push_back(std::move(sp));
+               }
+            PLOGI << "Play2D: " << s_parts.size() << " baked moving parts";
+         }
+         catch (const std::exception& e)
+         {
+            PLOGE << "Play2D: play2d.json not readable: " << e.what();
+         }
          s_state = s_fondo.sampler ? 1 : 0;
       }
       PLOGI << "Play2D: baked folder " << PathToUTF8(folder) << (s_state ? " ready" : " not found, normal 3D rendering");
@@ -79,7 +115,8 @@ bool IsReady(PinTable* table)
 
 void Release()
 {
-   for (Layer* l : { &s_fondo, &s_sopra, &s_palla })
+   s_parts.clear();
+   for (Layer* l : { &s_fondo, &s_sopra, &s_palla, &s_atlas })
    {
       if (l->tex && g_pplayer && g_pplayer->m_renderer)
          g_pplayer->m_renderer->m_renderDevice->m_texMan.UnloadTexture(l->tex);
@@ -92,15 +129,16 @@ void Release()
 }
 
 // Textured quad in clip space ([-1,1], y up), with alpha blending
-static void DrawQuad(RenderDevice* rd, const Layer& l, float x0, float y0, float x1, float y1)
+static void DrawQuad(RenderDevice* rd, const Layer& l, float x0, float y0, float x1, float y1, float u0 = 0.f, float v0 = 0.f, float u1 = 1.f, float v1 = 1.f)
 {
    if (!l.sampler)
       return;
+   // (x0,y0) bottom left, (x1,y1) top right in clip space; v0 is the top row of the image
    const Vertex3D_NoTex2 v[4] = {
-      { x1, y1, 0.f, 0.f, 0.f, 1.f, 1.f, 0.f },
-      { x0, y1, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f },
-      { x1, y0, 0.f, 0.f, 0.f, 1.f, 1.f, 1.f },
-      { x0, y0, 0.f, 0.f, 0.f, 1.f, 0.f, 1.f } };
+      { x1, y1, 0.f, 0.f, 0.f, 1.f, u1, v0 },
+      { x0, y1, 0.f, 0.f, 0.f, 1.f, u0, v0 },
+      { x1, y0, 0.f, 0.f, 0.f, 1.f, u1, v1 },
+      { x0, y0, 0.f, 0.f, 0.f, 1.f, u0, v1 } };
    Shader* const sh = rd->m_DMDShader;
    const vec4 white(1.f, 1.f, 1.f, 1.f);
    sh->SetVector(ShaderUniform::vColor_Intensity, &white);
@@ -178,6 +216,32 @@ static void DrawFPS(RenderDevice* rd, const RenderTarget* out)
    }
 }
 
+// Baked moving parts: the frame closest to the current physical state of each part
+static void DrawParts(RenderDevice* rd)
+{
+   for (const SpritePart& sp : s_parts)
+   {
+      float value;
+      if (sp.kind == "flipper")
+      {
+         Flipper* const flipper = static_cast<Flipper*>(sp.part);
+         HitFlipper* const hf = flipper->GetHitFlipper();
+         if (!hf || !flipper->m_d.m_visible)
+            continue;
+         value = hf->m_flipperMover.m_angleCur;
+      }
+      else
+         continue;
+      const Frame* best = &sp.frames[0];
+      for (const Frame& f : sp.frames)
+         if (fabsf(f.value - value) < fabsf(best->value - value))
+            best = &f;
+      const float x0 = best->x / s_bakedW * 2.f - 1.f, x1 = (best->x + best->w) / s_bakedW * 2.f - 1.f;
+      const float yTop = 1.f - best->y / s_bakedH * 2.f, yBot = 1.f - (best->y + best->h) / s_bakedH * 2.f;
+      DrawQuad(rd, s_atlas, x0, yBot, x1, yTop, best->u0, best->v0, best->u1, best->v1);
+   }
+}
+
 void Render(RenderView* view, bool runGameLogic)
 {
    Renderer* const r = g_pplayer->m_renderer.get();
@@ -197,6 +261,7 @@ void Render(RenderView* view, bool runGameLogic)
 
    // Static table (already lit and tonemapped on the PC)
    DrawQuad(rd, s_fondo, -1.f, -1.f, 1.f, 1.f);
+   DrawParts(rd);
 
    // Balls on the playfield level go under the 'sopra' layer, balls on ramps over it
    const ModelViewProj& mvp = view->GetMVP();

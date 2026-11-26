@@ -1076,13 +1076,15 @@ void RenderView::RenderDynamics()
    r->m_render_mask = IsUsingStaticPrepass() ? Renderer::DYNAMIC_ONLY : Renderer::DEFAULT;
    // Export2D runtime test: only balls and flippers are drawn each frame, over the static prepass
    const int play2D = (m_viewModeOverride == BG_INVALID && IsUsingStaticPrepass()) ? r->m_table->GetSettings().GetPlayer_Play2DMode() : 0;
-   if (!isBackdropEdit && play2D == 0)
+   if (!isBackdropEdit && play2D == 0 && !Export2D::IsBakingSprites())
       DrawBulbLightBuffer();
    for (auto renderable : g_pplayer->m_ptable->GetParts())
    {
       if (isBackdropEdit && !renderable->m_desktopBackdrop)
          continue;
       if (play2D == 1 && renderable->GetItemType() != eItemBall && renderable->GetItemType() != eItemFlipper)
+         continue;
+      if (Export2D::SkipPart(renderable)) // Export2D sprite baking: only the baked part
          continue;
       r->RenderItem(renderable, m_noBackdrop);
    }
@@ -2221,6 +2223,9 @@ void RenderView::Render()
       return;
    }
 
+   if (!IsMirror() && !m_editorView && m_viewModeOverride == BG_INVALID)
+      Export2D::BeforeRender();
+
    RenderStatics();
 
    // While static parts are being accumulated, the static pass renders probes with static parts only: re-render them for the dynamic pass
@@ -2248,6 +2253,9 @@ void RenderView::Render()
       rd->SetRenderTarget(initial_rt->m_name, initial_rt->m_rt);
       initial_rt->m_name += '-';
    }
+
+   if (!IsMirror() && !m_editorView && m_viewModeOverride == BG_INVALID)
+      Export2D::AfterDynamics(rd, GetBackBufferTexture());
 
    // Starts from the output of the render passes
    RenderTarget* renderedRT = GetBackBufferTexture();

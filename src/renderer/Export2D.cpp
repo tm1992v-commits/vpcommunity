@@ -6,6 +6,8 @@
 #include "Export2D.h"
 
 #include "core/player.h"
+#include "parts/flipper.h"
+#include "physics/hitflipper.h"
 #include "math/ModelViewProj.h"
 #include "renderer/RenderDevice.h"
 #include "renderer/RenderTarget.h"
@@ -14,6 +16,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <mutex>
+#include <sstream>
 
 #if defined(ENABLE_BGFX)
 #include <bgfx/bgfx.h>
@@ -165,6 +168,255 @@ static void WriteFiles()
    f << "}\n";
    PLOGI << "Export2D: static prepass saved to " << PathToUTF8(s_folder);
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Sprite baking of the moving parts
+
+struct SpriteJob
+{
+   IEditable* part;
+   string name;
+   string kind;
+   int step;
+   float value; // flipper: angle (radians)
+};
+
+enum class SPhase { Off, Build, Ready, Capturing, Done };
+static SPhase s_sphase = SPhase::Off;
+static std::vector<SpriteJob> s_jobs;
+static size_t s_jobIdx = 0;
+static IEditable* s_onlyPart = nullptr;
+static bool s_captureFrame = false;
+static bgfx::TextureHandle s_sColorTex = BGFX_INVALID_HANDLE, s_sDepthTex = BGFX_INVALID_HANDLE;
+static bgfx::TextureFormat::Enum s_sColorFormat = bgfx::TextureFormat::Count, s_sDepthFormat = bgfx::TextureFormat::Count;
+static std::vector<uint8_t> s_sColorData, s_sDepthData;
+static uint32_t s_sReadyFrame = UINT32_MAX;
+static int s_sWidth = 0, s_sHeight = 0;
+static std::vector<float> s_prepassDepth;
+static string s_spritesJson;
+static int s_stepsFlipper = 24;
+
+static float DepthValue(const uint8_t* data, bgfx::TextureFormat::Enum fmt, size_t i)
+{
+   if (fmt == bgfx::TextureFormat::D32F)
+      return reinterpret_cast<const float*>(data)[i];
+   if (fmt == bgfx::TextureFormat::D24S8)
+      return (float)(reinterpret_cast<const uint32_t*>(data)[i] & 0xFFFFFFu) / 16777215.f;
+   return 1.f;
+}
+
+static void StartSpritePhase()
+{
+   const char* const v = std::getenv("VPX_EXPORT2D_SPRITE");
+   if (v && *v == '0')
+   {
+      if (g_pplayer)
+         g_pplayer->SetCloseState(Player::CS_CLOSE_APP);
+      return;
+   }
+   if (const char* const n = std::getenv("VPX_EXPORT2D_PASSI"); n && *n)
+      s_stepsFlipper = std::clamp(std::atoi(n), 2, 128);
+   s_prepassDepth.resize((size_t)s_width * s_height);
+   for (size_t i = 0; i < s_prepassDepth.size(); i++)
+      s_prepassDepth[i] = DepthValue(s_depthData.data(), s_depthFormat, i);
+   std::lock_guard lock(s_mutex);
+   s_sphase = SPhase::Build;
+}
+
+static void BuildJobs()
+{
+   s_jobs.clear();
+   for (IEditable* part : g_pplayer->m_ptable->GetParts())
+   {
+      if (part->GetItemType() != eItemFlipper)
+         continue;
+      Flipper* const flipper = static_cast<Flipper*>(part);
+      HitFlipper* const hf = flipper->GetHitFlipper();
+      if (!hf || !flipper->m_d.m_visible)
+         continue;
+      const float a0 = hf->m_flipperMover.m_angleStart, a1 = hf->m_flipperMover.m_angleEnd;
+      for (int k = 0; k < s_stepsFlipper; k++)
+         s_jobs.push_back({ part, part->GetName(), "flipper"s, k, a0 + (a1 - a0) * (float)k / (float)(s_stepsFlipper - 1) });
+   }
+   s_jobIdx = 0;
+   s_spritesJson = "{\n  \"formato_versione\": 1,\n  \"larghezza\": " + std::to_string(s_width) + ",\n  \"altezza\": " + std::to_string(s_height) + ",\n  \"sprite\": [\n";
+   std::error_code ec;
+   std::filesystem::create_directories(s_folder / "sprite", ec);
+   PLOGI << "Export2D: " << s_jobs.size() << " sprite jobs";
+}
+
+static void ApplyJobState(const SpriteJob& job)
+{
+   // Every flipper at rest, the baked one at the job angle (set before each render, physics moves them in between)
+   for (IEditable* part : g_pplayer->m_ptable->GetParts())
+   {
+      if (part->GetItemType() != eItemFlipper)
+         continue;
+      HitFlipper* const hf = static_cast<Flipper*>(part)->GetHitFlipper();
+      if (!hf)
+         continue;
+      hf->m_flipperMover.m_angleCur = part == job.part ? job.value : hf->m_flipperMover.m_angleStart;
+      hf->m_flipperMover.m_angleSpeed = 0.f;
+      hf->m_flipperMover.m_angularMomentum = 0.f;
+   }
+}
+
+static void FinishSprites()
+{
+   s_spritesJson += "\n  ]\n}\n";
+   std::ofstream f(s_folder / "sprite.json", std::ios::trunc);
+   f << s_spritesJson;
+   if (bgfx::isValid(s_sColorTex))
+      bgfx::destroy(s_sColorTex);
+   if (bgfx::isValid(s_sDepthTex))
+      bgfx::destroy(s_sDepthTex);
+   s_sColorTex = s_sDepthTex = BGFX_INVALID_HANDLE;
+   s_onlyPart = nullptr;
+   PLOGI << "Export2D: sprites saved (" << s_jobs.size() << ")";
+   if (g_pplayer)
+      g_pplayer->SetCloseState(Player::CS_CLOSE_APP);
+}
+
+bool IsBakingSprites() { return s_onlyPart != nullptr; }
+
+bool SkipPart(IEditable* part) { return s_onlyPart != nullptr && part != s_onlyPart; }
+
+void BeforeRender()
+{
+   if (s_enabled != 1)
+      return;
+   std::lock_guard lock(s_mutex);
+   if (s_sphase == SPhase::Build)
+   {
+      BuildJobs();
+      s_sphase = SPhase::Ready;
+   }
+   if (s_sphase == SPhase::Ready)
+   {
+      if (s_jobIdx >= s_jobs.size())
+      {
+         s_sphase = SPhase::Done;
+         FinishSprites();
+         return;
+      }
+      s_onlyPart = s_jobs[s_jobIdx].part;
+      ApplyJobState(s_jobs[s_jobIdx]);
+      s_captureFrame = true;
+      s_sphase = SPhase::Capturing;
+   }
+   else if (s_sphase == SPhase::Capturing)
+      ApplyJobState(s_jobs[s_jobIdx]);
+}
+
+void AfterDynamics(RenderDevice* rd, RenderTarget* rt)
+{
+   if (s_enabled != 1 || !s_captureFrame)
+      return;
+   s_captureFrame = false;
+   rd->AddEndOfFrameCmd([rd, rt]()
+      {
+         const uint16_t w = (uint16_t)rt->GetWidth(), h = (uint16_t)rt->GetHeight();
+         if (!bgfx::isValid(s_sColorTex))
+         {
+            s_sWidth = w;
+            s_sHeight = h;
+            s_sColorFormat = rt->GetCoreColorFormat();
+            s_sDepthFormat = rt->GetCoreDepthFormat();
+            s_sColorTex = bgfx::createTexture2D(w, h, false, 1, s_sColorFormat, BGFX_TEXTURE_BLIT_DST | BGFX_TEXTURE_READ_BACK);
+            s_sDepthTex = bgfx::createTexture2D(w, h, false, 1, s_sDepthFormat, BGFX_TEXTURE_BLIT_DST | BGFX_TEXTURE_READ_BACK);
+            s_sColorData.resize((size_t)w * h * BytesPerPixel(s_sColorFormat));
+            s_sDepthData.resize((size_t)w * h * BytesPerPixel(s_sDepthFormat));
+            PLOGI << "Export2D: sprite readback " << w << "x" << h << " color " << FormatName(s_sColorFormat) << " depth " << FormatName(s_sDepthFormat);
+         }
+         rd->NextView();
+         auto region = [w, h](bgfx::TextureHandle t)
+         {
+            bgfx::TextureRegion r;
+            r.init(t, 0, 0, w, h);
+            r.mip = 0;
+            r.z = 0;
+            r.depth = 1;
+            return r;
+         };
+         bgfx::blit(rd->m_activeViewId, region(s_sColorTex), region(rt->GetCoreColorTexture()));
+         bgfx::blit(rd->m_activeViewId, region(s_sDepthTex), region(rt->GetCoreDepthTexture()));
+         const uint32_t f1 = bgfx::read(region(s_sColorTex), s_sColorData.data());
+         const uint32_t f2 = bgfx::read(region(s_sDepthTex), s_sDepthData.data());
+         std::lock_guard lock(s_mutex);
+         s_sReadyFrame = std::max(f1, f2);
+      });
+}
+
+static void SaveSprite(const SpriteJob& job)
+{
+   const int w = s_sWidth, h = s_sHeight;
+   if (w != s_width || h != s_height || s_sColorFormat != bgfx::TextureFormat::RGBA16F)
+   {
+      PLOGE << "Export2D: sprite buffer " << w << "x" << h << " " << FormatName(s_sColorFormat) << " does not match the static prepass, skipped";
+      return;
+   }
+   const int band = g_pplayer ? (int)((float)h * RenderView::GetPlayfieldTopBand(g_pplayer->m_ptable) + 0.5f) : 0;
+   const bool flipY = bgfx::getCaps()->originBottomLeft;
+   // Pixels of the part = in front of the static prepass
+   int x0 = w, y0 = h, x1 = -1, y1 = -1;
+   std::vector<uint8_t> mask((size_t)w * h, 0);
+   for (int y = 0; y < h; y++)
+   {
+      const int screenY = flipY ? h - 1 - y : y;
+      if (screenY < band)
+         continue;
+      for (int x = 0; x < w; x++)
+      {
+         const size_t i = (size_t)y * w + x;
+         if (DepthValue(s_sDepthData.data(), s_sDepthFormat, i) < s_prepassDepth[i] - 1e-6f)
+         {
+            mask[i] = 1;
+            x0 = std::min(x0, x);
+            x1 = std::max(x1, x);
+            y0 = std::min(y0, y);
+            y1 = std::max(y1, y);
+         }
+      }
+   }
+   const string file = "sprite/" + job.name + "_" + std::to_string(job.step) + ".bin";
+   int cw = 0, ch = 0;
+   if (x1 >= x0)
+   {
+      cw = x1 - x0 + 1;
+      ch = y1 - y0 + 1;
+      // Cropped RGBA16F, alpha = 1 on the part pixels, 0 elsewhere (rows as stored, same origin as fondo_colore.bin)
+      std::vector<uint8_t> out((size_t)cw * ch * 8);
+      const uint16_t one = 0x3C00, zero = 0;
+      for (int y = 0; y < ch; y++)
+         for (int x = 0; x < cw; x++)
+         {
+            const size_t si = (size_t)(y0 + y) * w + (x0 + x), di = (size_t)y * cw + x;
+            uint16_t* const d = reinterpret_cast<uint16_t*>(out.data() + di * 8);
+            const uint16_t* const src = reinterpret_cast<const uint16_t*>(s_sColorData.data() + si * 8);
+            d[0] = src[0];
+            d[1] = src[1];
+            d[2] = src[2];
+            d[3] = mask[si] ? one : zero;
+         }
+      WriteRaw(s_folder / file, out);
+   }
+   std::ostringstream e;
+   e << (s_jobIdx ? ",\n" : "") << "    {\"nome\": \"" << job.name << "\", \"tipo\": \"" << job.kind << "\", \"passo\": " << job.step << ", \"valore\": " << job.value
+     << ", \"x\": " << x0 << ", \"y\": " << y0 << ", \"w\": " << cw << ", \"h\": " << ch << ", \"file\": \"" << (cw ? file : "") << "\"}";
+   s_spritesJson += e.str();
+}
+
+static void OnSpriteFrameSubmitted(uint32_t frameIdx)
+{
+   std::lock_guard lock(s_mutex);
+   if (s_sphase != SPhase::Capturing || s_sReadyFrame == UINT32_MAX || frameIdx < s_sReadyFrame)
+      return;
+   SaveSprite(s_jobs[s_jobIdx]);
+   s_sReadyFrame = UINT32_MAX;
+   s_jobIdx++;
+   s_sphase = SPhase::Ready;
+}
+
 #endif
 
 void RequestCapture(RenderDevice* rd, RenderTarget* staticPrepass, const ModelViewProj& mvp)
@@ -220,6 +472,7 @@ void OnFrameSubmitted(uint32_t frameIdx)
 #if defined(ENABLE_BGFX)
    if (s_enabled != 1)
       return;
+   OnSpriteFrameSubmitted(frameIdx);
    {
       std::lock_guard lock(s_mutex);
       if (s_state != State::Waiting || frameIdx < s_readyFrame)
@@ -230,8 +483,7 @@ void OnFrameSubmitted(uint32_t frameIdx)
    bgfx::destroy(s_colorTex);
    bgfx::destroy(s_depthTex);
    s_colorTex = s_depthTex = BGFX_INVALID_HANDLE;
-   if (g_pplayer)
-      g_pplayer->SetCloseState(Player::CS_CLOSE_APP);
+   StartSpritePhase();
 #endif
 }
 

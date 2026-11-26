@@ -22,4 +22,11 @@ namespace Export2D
 
    // Called by the render device after each bgfx::frame() (render thread)
    void OnFrameSubmitted(uint32_t frameIdx);
+
+   // Sprite baking of the moving parts (after the static prepass): each part is rendered alone in each of its states,
+   // and the pixels that are in front of the static prepass are saved (cropped) with their state.
+   bool IsBakingSprites();                     // A sprite job is being rendered: only its part is drawn
+   bool SkipPart(class IEditable* part);       // True for the parts not drawn while baking a sprite
+   void BeforeRender();                        // Logic thread, start of the playfield view render: applies the job state
+   void AfterDynamics(RenderDevice* rd, RenderTarget* backBuffer); // Logic thread, after the dynamic parts: schedules the readback
 }

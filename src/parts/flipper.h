@@ -165,6 +165,8 @@ public:
    // Computes the 4 tangent vertices and end center of the flipper shape (pure geometry helper)
    void GetVertices(const float basex, const float basey, const float angle, const float baseradius, const float endradius, Vertex2D &vEndCenter, Vertex2D (&rgvTangents)[4]) const;
 
+   HitFlipper* GetHitFlipper() const { return m_phitflipper; } // Export2D: sprite baking sets the rendered angle
+
 private:
    Renderer *m_renderer = nullptr;
    std::shared_ptr<MeshBuffer> m_meshBuffer;
