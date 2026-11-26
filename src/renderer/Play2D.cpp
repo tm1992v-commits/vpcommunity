@@ -49,6 +49,10 @@ struct SpritePart
    vector<Frame> frames; // sorted by value
 };
 static vector<SpritePart> s_parts;
+static int s_litCount = 0, s_logFrame = 0;
+// VPX sorts the draw commands of a pass: ours are all 'transparent' with a decreasing depth, which keeps the submission order
+static float s_order = 0.f;
+static float NextDepth() { return s_order -= 1.f; }
 static vector<Flasher*> s_flashers; // Drawn live: textured quads with the image the script gives them (DMD digits, flasher effects)
 
 static void LoadLayer(Layer& l, const std::filesystem::path& p)
@@ -153,7 +157,7 @@ static void DrawQuad(RenderDevice* rd, const Layer& l, float x0, float y0, float
    sh->SetTexture(ShaderUniform::tex_sprite, l.sampler, SamplerFilter::SF_BILINEAR, SamplerAddressMode::SA_CLAMP, SamplerAddressMode::SA_CLAMP);
    sh->SetVector(ShaderUniform::glassArea, 0.f, 0.f, 1.f, 1.f);
    sh->SetVector(ShaderUniform::glassPad, 0.f, 0.f, 0.f, 0.f);
-   rd->DrawTexturedQuad(sh, v);
+   rd->DrawTexturedQuad(sh, v, true, NextDepth());
 }
 
 static void DrawBall(RenderDevice* rd, const ModelViewProj& mvp, Ball* ball)
@@ -182,7 +186,7 @@ static void DrawRect(RenderDevice* rd, float x0, float y0, float x1, float y1, c
    sh->SetTechnique(ShaderTechnique::basic_noDMD_notex);
    sh->SetVector(ShaderUniform::glassArea, 0.f, 0.f, 1.f, 1.f);
    sh->SetVector(ShaderUniform::glassPad, 0.f, 0.f, 0.f, 0.f);
-   rd->DrawTexturedQuad(sh, v);
+   rd->DrawTexturedQuad(sh, v, true, NextDepth());
 }
 
 // Tiny FPS counter: 7 segment digits made of plain quads, averaged every half second (almost free to draw)
@@ -278,15 +282,18 @@ static void DrawLights(RenderDevice* rd)
    sh->SetVector(ShaderUniform::glassPad, 0.f, 0.f, 0.f, 0.f);
    rd->SetRenderState(RenderState::SRCBLEND, RenderState::SRC_ALPHA);
    rd->SetRenderState(RenderState::DESTBLEND, RenderState::ONE);
+   s_litCount = 0;
    for (const SpritePart& sp : s_parts)
    {
       if (sp.kind != "luce")
          continue;
       const Light* const light = static_cast<const Light*>(sp.part);
       const float full = light->m_d.m_intensity * light->m_d.m_intensity_scale;
-      const float f = full > 0.f ? std::min(light->m_currentIntensity / full, 1.f) : 0.f;
+      static const bool allOn = std::getenv("PLAY2D_LUCI_TUTTE") != nullptr; // test: every light at full intensity
+      const float f = allOn ? 1.f : full > 0.f ? std::min(light->m_currentIntensity / full, 1.f) : 0.f;
       if (f < 0.004f)
          continue;
+      s_litCount++;
       const Frame& fr = sp.frames[0];
       const float x0 = fr.x / s_bakedW * 2.f - 1.f, x1 = (fr.x + fr.w) / s_bakedW * 2.f - 1.f;
       const float yTop = 1.f - fr.y / s_bakedH * 2.f, yBot = 1.f - (fr.y + fr.h) / s_bakedH * 2.f;
@@ -296,10 +303,19 @@ static void DrawLights(RenderDevice* rd)
          { x1, yBot, 0.f, 0.f, 0.f, 1.f, fr.u1, fr.v1 },
          { x0, yBot, 0.f, 0.f, 0.f, 1.f, fr.u0, fr.v1 } };
       const vec4 c(1.f, 1.f, 1.f, f);
+      sh->SetTechnique(ShaderTechnique::basic_noDMD);
+      sh->SetTexture(ShaderUniform::tex_sprite, s_atlas.sampler, SamplerFilter::SF_BILINEAR, SamplerAddressMode::SA_CLAMP, SamplerAddressMode::SA_CLAMP);
+      sh->SetVector(ShaderUniform::glassArea, 0.f, 0.f, 1.f, 1.f);
+      sh->SetVector(ShaderUniform::glassPad, 0.f, 0.f, 0.f, 0.f);
       sh->SetVector(ShaderUniform::vColor_Intensity, &c);
-      rd->DrawTexturedQuad(sh, v);
+      rd->SetRenderState(RenderState::ALPHABLENDENABLE, RenderState::RS_TRUE);
+      rd->SetRenderState(RenderState::SRCBLEND, RenderState::SRC_ALPHA);
+      rd->SetRenderState(RenderState::DESTBLEND, RenderState::ONE);
+      rd->DrawTexturedQuad(sh, v, true, NextDepth());
    }
    rd->SetRenderState(RenderState::DESTBLEND, RenderState::INVSRC_ALPHA);
+   if ((s_logFrame++ % 300) == 0)
+      PLOGI << "Play2D: lights lit this frame " << s_litCount;
 }
 
 // Flashers drawn live as projected textured quads (no lighting): current image, color, opacity and blend mode
@@ -342,7 +358,7 @@ static void DrawFlashers(RenderDevice* rd, const ModelViewProj& mvp)
       sh->SetTexture(ShaderUniform::tex_sprite, rd->m_texMan.LoadTexture(img, true), SamplerFilter::SF_BILINEAR, SamplerAddressMode::SA_CLAMP, SamplerAddressMode::SA_CLAMP);
       rd->SetRenderState(RenderState::SRCBLEND, RenderState::SRC_ALPHA);
       rd->SetRenderState(RenderState::DESTBLEND, d.m_addBlend != FlasherData::AB_NONE ? RenderState::ONE : RenderState::INVSRC_ALPHA);
-      rd->DrawTexturedQuad(sh, strip);
+      rd->DrawTexturedQuad(sh, strip, true, NextDepth());
    }
    rd->SetRenderState(RenderState::SRCBLEND, RenderState::SRC_ALPHA);
    rd->SetRenderState(RenderState::DESTBLEND, RenderState::INVSRC_ALPHA);
@@ -354,6 +370,7 @@ void Render(RenderView* view, bool runGameLogic)
    RenderDevice* const rd = r->m_renderDevice;
    RenderTarget* const out = view->GetOutput();
 
+   s_order = 1000000.f;
    rd->SetRenderTarget("Play2D"s, out, false, true);
    rd->Clear(clearType::TARGET | clearType::ZBUFFER, 0x00000000);
 
@@ -366,9 +383,9 @@ void Render(RenderView* view, bool runGameLogic)
    rd->SetRenderState(RenderState::BLENDOP, RenderState::BLENDOP_ADD);
 
    // Static table (already lit and tonemapped on the PC)
+   // Order: static table, moving parts, balls under the 'sopra' layer (ramps, rails...), lights (they also light the ramps), balls over it
    DrawQuad(rd, s_fondo, -1.f, -1.f, 1.f, 1.f);
    DrawRestLayer(rd);
-   DrawLights(rd);
    DrawParts(rd);
 
    // Balls on the playfield level go under the 'sopra' layer, balls on ramps over it
@@ -377,6 +394,9 @@ void Render(RenderView* view, bool runGameLogic)
       if (ball->m_d.m_visible && ball->GetPosition().z < s_soglia)
          DrawBall(rd, mvp, ball);
    DrawQuad(rd, s_sopra, -1.f, -1.f, 1.f, 1.f);
+   DrawLights(rd);
+   rd->SetRenderState(RenderState::SRCBLEND, RenderState::SRC_ALPHA);
+   rd->SetRenderState(RenderState::DESTBLEND, RenderState::INVSRC_ALPHA);
    for (Ball* ball : g_pplayer->m_vball)
       if (ball->m_d.m_visible && ball->GetPosition().z >= s_soglia)
          DrawBall(rd, mvp, ball);
