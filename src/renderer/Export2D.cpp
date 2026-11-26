@@ -7,6 +7,7 @@
 
 #include "core/player.h"
 #include "parts/flipper.h"
+#include "parts/primitive.h"
 #include "physics/hitflipper.h"
 #include "math/ModelViewProj.h"
 #include "renderer/RenderDevice.h"
@@ -15,6 +16,7 @@
 
 #include <cstdlib>
 #include <fstream>
+#include <map>
 #include <mutex>
 #include <sstream>
 
@@ -177,15 +179,28 @@ struct SpriteJob
    IEditable* part;
    string name;
    string kind;
-   int step;
-   float value; // flipper: angle (radians)
+   int step;     // -1 = probe job (no image: snapshot of the primitives to find the ones linked to the part)
+   float value;  // flipper: angle (radians)
+   int group;    // index in s_groups: the part and the parts the script moves with it
 };
+struct SpriteGroup
+{
+   IEditable* part;
+   std::vector<std::vector<float>> probes; // primitive transforms at the probe states
+   std::vector<IEditable*> drawn;          // parts rendered for the images (the part if visible + the linked primitives)
+};
+static std::vector<SpriteGroup> s_groups;
+static std::vector<Primitive*> s_primitives;
+static std::map<IEditable*, std::pair<float, float>> s_flipperAngles; // original start / end angles
+static int s_waitFrames = 0;
+static constexpr int WAIT_FRAMES = 4; // frames for the script to follow the new state before capturing
 
 enum class SPhase { Off, Build, Ready, Capturing, Done };
 static SPhase s_sphase = SPhase::Off;
 static std::vector<SpriteJob> s_jobs;
 static size_t s_jobIdx = 0;
-static IEditable* s_onlyPart = nullptr;
+static IEditable* s_onlyPart = nullptr; // part of the current job (sprite baking in progress)
+static std::vector<IEditable*> s_drawn;  // parts rendered for the current job
 static bool s_captureFrame = false;
 static bgfx::TextureHandle s_sColorTex = BGFX_INVALID_HANDLE, s_sDepthTex = BGFX_INVALID_HANDLE;
 static bgfx::TextureFormat::Enum s_sColorFormat = bgfx::TextureFormat::Count, s_sDepthFormat = bgfx::TextureFormat::Count;
@@ -194,6 +209,7 @@ static uint32_t s_sReadyFrame = UINT32_MAX;
 static int s_sWidth = 0, s_sHeight = 0;
 static std::vector<float> s_prepassDepth;
 static string s_spritesJson;
+static int s_spritesWritten = 0;
 static int s_stepsFlipper = 24;
 
 static float DepthValue(const uint8_t* data, bgfx::TextureFormat::Enum fmt, size_t i)
@@ -223,31 +239,34 @@ static void StartSpritePhase()
    s_sphase = SPhase::Build;
 }
 
+static std::vector<float> SnapshotPrimitives()
+{
+   std::vector<float> v;
+   v.reserve(s_primitives.size() * 16);
+   for (const Primitive* p : s_primitives)
+   {
+      v.push_back(p->m_d.m_vPosition.x);
+      v.push_back(p->m_d.m_vPosition.y);
+      v.push_back(p->m_d.m_vPosition.z);
+      v.push_back(p->m_d.m_vSize.x);
+      v.push_back(p->m_d.m_vSize.y);
+      v.push_back(p->m_d.m_vSize.z);
+      for (int k = 0; k < 9; k++)
+         v.push_back(p->m_d.m_aRotAndTra[k]);
+      v.push_back(p->m_d.m_visible ? 1.f : 0.f);
+   }
+   return v;
+}
+
 static void BuildJobs()
 {
    s_jobs.clear();
+   s_groups.clear();
+   s_primitives.clear();
+   s_flipperAngles.clear();
    for (IEditable* part : g_pplayer->m_ptable->GetParts())
-   {
-      if (part->GetItemType() != eItemFlipper)
-         continue;
-      Flipper* const flipper = static_cast<Flipper*>(part);
-      HitFlipper* const hf = flipper->GetHitFlipper();
-      if (!hf || !flipper->m_d.m_visible)
-         continue;
-      const float a0 = hf->m_flipperMover.m_angleStart, a1 = hf->m_flipperMover.m_angleEnd;
-      for (int k = 0; k < s_stepsFlipper; k++)
-         s_jobs.push_back({ part, part->GetName(), "flipper"s, k, a0 + (a1 - a0) * (float)k / (float)(s_stepsFlipper - 1) });
-   }
-   s_jobIdx = 0;
-   s_spritesJson = "{\n  \"formato_versione\": 1,\n  \"larghezza\": " + std::to_string(s_width) + ",\n  \"altezza\": " + std::to_string(s_height) + ",\n  \"sprite\": [\n";
-   std::error_code ec;
-   std::filesystem::create_directories(s_folder / "sprite", ec);
-   PLOGI << "Export2D: " << s_jobs.size() << " sprite jobs";
-}
-
-static void ApplyJobState(const SpriteJob& job)
-{
-   // Every flipper at rest, the baked one at the job angle (set before each render, physics moves them in between)
+      if (part->GetItemType() == eItemPrimitive)
+         s_primitives.push_back(static_cast<Primitive*>(part));
    for (IEditable* part : g_pplayer->m_ptable->GetParts())
    {
       if (part->GetItemType() != eItemFlipper)
@@ -255,10 +274,56 @@ static void ApplyJobState(const SpriteJob& job)
       HitFlipper* const hf = static_cast<Flipper*>(part)->GetHitFlipper();
       if (!hf)
          continue;
-      hf->m_flipperMover.m_angleCur = part == job.part ? job.value : hf->m_flipperMover.m_angleStart;
+      const float a0 = hf->m_flipperMover.m_angleStart, a1 = hf->m_flipperMover.m_angleEnd;
+      s_flipperAngles[part] = { a0, a1 };
+      const int g = (int)s_groups.size();
+      s_groups.push_back({ part, {}, {} });
+      // Probes at rest and fully up, then the images
+      s_jobs.push_back({ part, part->GetName(), "flipper"s, -1, a0, g });
+      s_jobs.push_back({ part, part->GetName(), "flipper"s, -1, a1, g });
+      for (int k = 0; k < s_stepsFlipper; k++)
+         s_jobs.push_back({ part, part->GetName(), "flipper"s, k, a0 + (a1 - a0) * (float)k / (float)(s_stepsFlipper - 1), g });
+   }
+   s_jobIdx = 0;
+   s_spritesJson = "{\n  \"formato_versione\": 1,\n  \"larghezza\": " + std::to_string(s_width) + ",\n  \"altezza\": " + std::to_string(s_height) + ",\n  \"sprite\": [\n";
+   std::error_code ec;
+   std::filesystem::create_directories(s_folder / "sprite", ec);
+   PLOGI << "Export2D: " << s_jobs.size() << " sprite jobs, " << s_primitives.size() << " primitives watched";
+}
+
+static void ApplyJobState(const SpriteJob& job)
+{
+   // Every flipper at rest, the baked one held at the job angle: start = end = angle, so that the physics keeps it there
+   // and the script (flipper animate events, timers) moves its decorations to the same angle
+   for (const auto& [part, angles] : s_flipperAngles)
+   {
+      HitFlipper* const hf = static_cast<Flipper*>(part)->GetHitFlipper();
+      const float a = part == job.part ? job.value : angles.first;
+      hf->m_flipperMover.SetStartAngle(a);
+      hf->m_flipperMover.SetEndAngle(a);
+      hf->m_flipperMover.m_angleCur = a;
       hf->m_flipperMover.m_angleSpeed = 0.f;
       hf->m_flipperMover.m_angularMomentum = 0.f;
    }
+}
+
+static void ResolveGroup(SpriteGroup& grp)
+{
+   grp.drawn.clear();
+   if (static_cast<Flipper*>(grp.part)->m_d.m_visible)
+      grp.drawn.push_back(grp.part);
+   if (grp.probes.size() == 2)
+      for (size_t i = 0; i < s_primitives.size(); i++)
+      {
+         bool moved = false;
+         for (int k = 0; k < 16; k++)
+            moved |= fabsf(grp.probes[0][i * 16 + k] - grp.probes[1][i * 16 + k]) > 1e-4f;
+         if (moved)
+         {
+            grp.drawn.push_back(s_primitives[i]);
+            PLOGI << "Export2D: primitive '" << s_primitives[i]->GetName() << "' moves with '" << grp.part->GetName() << "'";
+         }
+      }
 }
 
 static void FinishSprites()
@@ -272,6 +337,7 @@ static void FinishSprites()
       bgfx::destroy(s_sDepthTex);
    s_sColorTex = s_sDepthTex = BGFX_INVALID_HANDLE;
    s_onlyPart = nullptr;
+   s_drawn.clear();
    PLOGI << "Export2D: sprites saved (" << s_jobs.size() << ")";
    if (g_pplayer)
       g_pplayer->SetCloseState(Player::CS_CLOSE_APP);
@@ -279,7 +345,7 @@ static void FinishSprites()
 
 bool IsBakingSprites() { return s_onlyPart != nullptr; }
 
-bool SkipPart(IEditable* part) { return s_onlyPart != nullptr && part != s_onlyPart; }
+bool SkipPart(IEditable* part) { return s_onlyPart != nullptr && std::find(s_drawn.begin(), s_drawn.end(), part) == s_drawn.end(); }
 
 void BeforeRender()
 {
@@ -299,10 +365,35 @@ void BeforeRender()
          FinishSprites();
          return;
       }
-      s_onlyPart = s_jobs[s_jobIdx].part;
-      ApplyJobState(s_jobs[s_jobIdx]);
-      s_captureFrame = true;
+      const SpriteJob& job = s_jobs[s_jobIdx];
+      SpriteGroup& grp = s_groups[job.group];
+      if (job.step == 0)
+         ResolveGroup(grp);
+      s_onlyPart = job.part;
+      s_drawn = job.step < 0 ? std::vector<IEditable*> { job.part } : grp.drawn;
+      ApplyJobState(job);
+      s_waitFrames = WAIT_FRAMES;
       s_sphase = SPhase::Capturing;
+   }
+   else if (s_sphase == SPhase::Capturing && s_sReadyFrame == UINT32_MAX && !s_captureFrame)
+   {
+      const SpriteJob& job = s_jobs[s_jobIdx];
+      ApplyJobState(job);
+      if (--s_waitFrames > 0)
+         return;
+      if (job.step < 0)
+      {
+         s_groups[job.group].probes.push_back(SnapshotPrimitives());
+         s_jobIdx++;
+         s_sphase = SPhase::Ready;
+      }
+      else if (s_drawn.empty())
+      {
+         s_jobIdx++; // Nothing to draw (invisible flipper without decorations)
+         s_sphase = SPhase::Ready;
+      }
+      else
+         s_captureFrame = true;
    }
    else if (s_sphase == SPhase::Capturing)
       ApplyJobState(s_jobs[s_jobIdx]);
@@ -313,6 +404,10 @@ void AfterDynamics(RenderDevice* rd, RenderTarget* rt)
    if (s_enabled != 1 || !s_captureFrame)
       return;
    s_captureFrame = false;
+   {
+      std::lock_guard lock(s_mutex);
+      s_sReadyFrame = UINT32_MAX - 1; // readback pending (set to the ready frame by the end of frame command)
+   }
    rd->AddEndOfFrameCmd([rd, rt]()
       {
          const uint16_t w = (uint16_t)rt->GetWidth(), h = (uint16_t)rt->GetHeight();
@@ -401,7 +496,7 @@ static void SaveSprite(const SpriteJob& job)
       WriteRaw(s_folder / file, out);
    }
    std::ostringstream e;
-   e << (s_jobIdx ? ",\n" : "") << "    {\"nome\": \"" << job.name << "\", \"tipo\": \"" << job.kind << "\", \"passo\": " << job.step << ", \"valore\": " << job.value
+   e << (s_spritesWritten++ ? ",\n" : "") << "    {\"nome\": \"" << job.name << "\", \"tipo\": \"" << job.kind << "\", \"passo\": " << job.step << ", \"valore\": " << job.value
      << ", \"x\": " << x0 << ", \"y\": " << y0 << ", \"w\": " << cw << ", \"h\": " << ch << ", \"file\": \"" << (cw ? file : "") << "\"}";
    s_spritesJson += e.str();
 }

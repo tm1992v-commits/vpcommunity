@@ -237,7 +237,7 @@ static void DrawParts(RenderDevice* rd)
       {
          Flipper* const flipper = static_cast<Flipper*>(sp.part);
          HitFlipper* const hf = flipper->GetHitFlipper();
-         if (!hf || !flipper->m_d.m_visible)
+         if (!hf) // Invisible flippers too: their baked images hold the decorations the script moves with them
             continue;
          value = hf->m_flipperMover.m_angleCur;
       }
