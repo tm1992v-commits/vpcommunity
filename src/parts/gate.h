@@ -107,6 +107,9 @@ private:
 
    LineSeg *m_plineseg = nullptr;
    HitGate *m_phitgate = nullptr;
+public:
+   HitGate *GetHitGate() const { return m_phitgate; } // Export2D
+private:
    float m_lastAngle = FLT_MAX;
 
    std::shared_ptr<MeshBuffer> m_wireMeshBuffer;

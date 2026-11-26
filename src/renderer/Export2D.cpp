@@ -8,6 +8,9 @@
 #include "core/player.h"
 #include "parts/ball.h"
 #include "parts/flipper.h"
+#include "parts/gate.h"
+#include "parts/spinner.h"
+#include "physics/collideex.h"
 #include "parts/light.h"
 #include "parts/primitive.h"
 #include "physics/hitflipper.h"
@@ -40,7 +43,8 @@ static int s_enabled = -1; // -1 unknown, 0 off, 1 on
 static string s_passo = "tutti"s;
 static const char* const PASSI[] = { "fondo", "palette", "luci", "pezzi", "palla" };
 static bool Passo(const string& p) { return s_passo == p || (s_passo == "tutti" && p != "esporta"); }
-static string PassoDi(const string& kind) { return kind == "flipper" ? "palette"s : kind == "luce" ? "luci"s : kind == "riposo" ? "pezzi"s : "palla"s; }
+static bool IsMover(const string& kind) { return kind == "spinner" || kind == "cancello"; } // parts with a physical angle
+static string PassoDi(const string& kind) { return kind == "flipper" ? "palette"s : kind == "luce" ? "luci"s : (kind == "riposo" || IsMover(kind)) ? "pezzi"s : "palla"s; }
 
 #if defined(ENABLE_BGFX)
 static std::mutex s_mutex;
@@ -292,6 +296,8 @@ struct SpriteGroup
 static std::vector<SpriteGroup> s_groups;
 static std::vector<Primitive*> s_primitives;
 static std::map<IEditable*, std::pair<float, float>> s_flipperAngles; // original start / end angles
+static std::map<IEditable*, float> s_moverRest; // spinners and gates: angle at rest (held there while baking the others)
+static int s_stepsSpinner = 24, s_stepsGate = 12;
 static std::vector<Light*> s_lights;
 static std::vector<Vertex3Ds> s_ballPos; // ball baking positions (playfield)
 static Ball* s_bakeBall = nullptr;
@@ -422,6 +428,55 @@ static void BuildJobs()
       for (int k = 0; Passo("palette") && k < s_stepsFlipper; k++)
          s_jobs.push_back({ part, part->GetName(), "flipper"s, k, a0 + (a1 - a0) * (float)k / (float)(s_stepsFlipper - 1), g });
    }
+   // Spinners and gates: one image per angle (probes first: decorations the script turns with them)
+   s_moverRest.clear();
+   if (Passo("pezzi"))
+      for (IEditable* part : g_pplayer->m_ptable->GetParts())
+      {
+         float rest, a0, a1;
+         int steps;
+         string kind;
+         if (part->GetItemType() == eItemSpinner)
+         {
+            const HitSpinner* const hs = static_cast<Spinner*>(part)->GetHitSpinner();
+            if (!hs)
+               continue;
+            rest = hs->m_spinnerMover.m_angle;
+            a0 = hs->m_spinnerMover.m_angleMin;
+            a1 = hs->m_spinnerMover.m_angleMax;
+            steps = s_stepsSpinner;
+            if (fabsf(a1 - a0) < 1e-3f) // free spinner: the whole turn
+            {
+               a0 = 0.f;
+               a1 = (float)(2.0 * M_PI) * (float)(steps - 1) / (float)steps;
+            }
+            kind = "spinner";
+         }
+         else if (part->GetItemType() == eItemGate)
+         {
+            const Gate* const gate = static_cast<Gate*>(part);
+            const HitGate* const hg = gate->GetHitGate();
+            if (!hg)
+               continue;
+            rest = hg->m_gateMover.m_angle;
+            a1 = hg->m_gateMover.m_angleMax;
+            a0 = gate->m_d.m_twoWay ? -a1 : hg->m_gateMover.m_angleMin;
+            steps = s_stepsGate;
+            kind = "cancello";
+         }
+         else
+            continue;
+         s_moverRest[part] = rest;
+         const int g = (int)s_groups.size();
+         s_groups.push_back({ part, {}, {} });
+         for (int rep = 0; rep < 2; rep++)
+         {
+            s_jobs.push_back({ part, part->GetName(), kind, -1, a0, g });
+            s_jobs.push_back({ part, part->GetName(), kind, -1, (a0 + a1) * 0.5f, g });
+         }
+         for (int k = 0; k < steps; k++)
+            s_jobs.push_back({ part, part->GetName(), kind, k, a0 + (a1 - a0) * (float)k / (float)(steps - 1), g });
+      }
    // All the other moving parts (bumpers, targets, toys, kickers...) at rest, in one layer (lights off)
    if (Passo("pezzi") && !g_pplayer->m_ptable->GetParts().empty())
    {
@@ -496,6 +551,23 @@ static void ApplyJobState(const SpriteJob& job)
       hf->m_flipperMover.m_angleSpeed = 0.f;
       hf->m_flipperMover.m_angularMomentum = 0.f;
    }
+   for (const auto& [part, rest] : s_moverRest)
+   {
+      const float a = part == job.part ? job.value : rest;
+      if (part->GetItemType() == eItemSpinner)
+      {
+         if (HitSpinner* const hs = static_cast<Spinner*>(part)->GetHitSpinner())
+         {
+            hs->m_spinnerMover.m_angle = a;
+            hs->m_spinnerMover.m_anglespeed = 0.f;
+         }
+      }
+      else if (HitGate* const hg = static_cast<Gate*>(part)->GetHitGate())
+      {
+         hg->m_gateMover.m_angle = a;
+         hg->m_gateMover.m_anglespeed = 0.f;
+      }
+   }
    for (Light* light : s_lights)
       light->m_export2DIntensity = job.kind == "palla" ? -1.f : (job.kind == "luce" && light == job.part) ? light->m_d.m_intensity * light->m_d.m_intensity_scale : 0.f;
    // Flipper image: the linked decorations are placed by the baking, interpolated between their 'down' and 'up' states
@@ -525,10 +597,13 @@ static void ResolveGroup(SpriteGroup& grp)
       return;
    grp.resolved = true;
    grp.drawn.clear();
-   if (static_cast<Flipper*>(grp.part)->m_d.m_visible)
+   const ItemTypeEnum type = grp.part->GetItemType();
+   const bool visible = type == eItemFlipper ? static_cast<Flipper*>(grp.part)->m_d.m_visible
+                      : type == eItemSpinner ? static_cast<Spinner*>(grp.part)->m_d.m_visible : static_cast<Gate*>(grp.part)->m_d.m_visible;
+   if (visible)
       grp.drawn.push_back(grp.part);
-   const Flipper* const flipper = static_cast<const Flipper*>(grp.part);
-   const float reach = std::max(flipper->m_d.m_FlipperRadiusMax, flipper->m_d.m_FlipperRadius) + 2.f * flipper->m_d.m_BaseRadius;
+   const Flipper* const flipper = type == eItemFlipper ? static_cast<const Flipper*>(grp.part) : nullptr;
+   const float reach = flipper ? std::max(flipper->m_d.m_FlipperRadiusMax, flipper->m_d.m_FlipperRadius) + 2.f * flipper->m_d.m_BaseRadius : 0.f;
    if (grp.probes.size() >= 2)
       for (size_t i = 0; i < s_primitives.size(); i++)
       {
@@ -539,7 +614,7 @@ static void ResolveGroup(SpriteGroup& grp)
                for (int k = 0; k < 16; k++)
                   moved |= fabsf(grp.probes[a][i * 16 + k] - grp.probes[b][i * 16 + k]) > 1e-4f;
          // Fallback: a primitive that moves during the baking and sits on the flipper pivot (script timers may miss the probes)
-         if (!moved && i < s_everMoved.size() && s_everMoved[i])
+         if (!moved && flipper && i < s_everMoved.size() && s_everMoved[i])
          {
             const Vertex3Ds& pp = s_primitives[i]->m_d.m_vPosition;
             moved = sqrtf(sqrf(pp.x - flipper->m_d.m_Center.x) + sqrf(pp.y - flipper->m_d.m_Center.y)) < reach;
@@ -621,9 +696,9 @@ static void UpdateRegister()
          for (const SpriteJob& job : s_jobs)
             if (PassoDi(job.kind) == passo && job.step >= 0)
             {
-               if (job.kind == "flipper" || job.kind == "luce")
+               if (job.kind == "flipper" || job.kind == "luce" || IsMover(job.kind))
                   add(sec, job.name);
-               if (job.kind == "flipper" || job.kind == "riposo") // decorations moved with a flipper / parts of the rest layer
+               if (job.kind == "flipper" || job.kind == "riposo" || IsMover(job.kind)) // decorations moved with a flipper / parts of the rest layer
                   for (const IEditable* part : s_groups[job.group].drawn)
                      add(sec, part->GetName());
             }
@@ -767,7 +842,7 @@ void BeforeRender()
       }
       const SpriteJob& job = s_jobs[s_jobIdx];
       SpriteGroup& grp = s_groups[job.group];
-      if (job.step == 0 && job.kind == "flipper")
+      if (job.step == 0 && (job.kind == "flipper" || IsMover(job.kind)))
          ResolveGroup(grp);
       if (job.kind == "palla")
       {
@@ -778,8 +853,9 @@ void BeforeRender()
       if (job.kind == "riposo")
       {
          // Every part except balls, flippers with their decorations, lights and flashers (drawn live or baked apart)
+         auto withSprites = [](const IEditable* p) { const ItemTypeEnum t = p->GetItemType(); return t == eItemFlipper || t == eItemSpinner || t == eItemGate; };
          for (SpriteGroup& other : s_groups)
-            if (other.part->GetItemType() == eItemFlipper)
+            if (withSprites(other.part))
                ResolveGroup(other);
          grp.drawn.clear();
          for (IEditable* part : g_pplayer->m_ptable->GetParts())
@@ -792,8 +868,8 @@ void BeforeRender()
                if (s_primitives[i] == part && i < s_everMoved.size() && s_everMoved[i])
                   linked = true; // moving primitive: never frozen in the rest layer
             for (const SpriteGroup& other : s_groups)
-               if (other.part->GetItemType() == eItemFlipper && std::find(other.drawn.begin(), other.drawn.end(), part) != other.drawn.end())
-                  linked = true;
+               if (withSprites(other.part) && (other.part == part || std::find(other.drawn.begin(), other.drawn.end(), part) != other.drawn.end()))
+                  linked = true; // has its own images (or moves with a part that has them)
             if (!linked)
                grp.drawn.push_back(part);
          }

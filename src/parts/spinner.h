@@ -106,6 +106,9 @@ private:
    float m_posZ;
 
    HitSpinner *m_phitspinner = nullptr;
+public:
+   HitSpinner *GetHitSpinner() const { return m_phitspinner; } // Export2D
+private:
    float m_lastAngle;
 
    // ISpinner

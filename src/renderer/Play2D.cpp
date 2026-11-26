@@ -8,6 +8,9 @@
 #include "parts/ball.h"
 #include "parts/flasher.h"
 #include "parts/flipper.h"
+#include "parts/gate.h"
+#include "parts/spinner.h"
+#include "physics/collideex.h"
 #include "parts/light.h"
 #include "physics/hitflipper.h"
 #include "parts/pintable.h"
@@ -370,11 +373,36 @@ static void DrawParts(RenderDevice* rd)
             continue;
          value = hf->m_flipperMover.m_angleCur;
       }
+      else if (sp.kind == "spinner")
+      {
+         const HitSpinner* const hs = static_cast<Spinner*>(sp.part)->GetHitSpinner();
+         if (!hs)
+            continue;
+         value = hs->m_spinnerMover.m_angle;
+      }
+      else if (sp.kind == "cancello")
+      {
+         const HitGate* const hg = static_cast<Gate*>(sp.part)->GetHitGate();
+         if (!hg)
+            continue;
+         value = hg->m_gateMover.m_angle;
+      }
       else
          continue; // lights are drawn by DrawLights
+      // Closest baked angle (spinners turn freely: the distance goes round the circle)
+      auto dist = [&sp, value](const Frame& f)
+      {
+         float d = fabsf(f.value - value);
+         if (sp.kind == "spinner")
+         {
+            d = fmodf(d, (float)(2.0 * M_PI));
+            d = std::min(d, (float)(2.0 * M_PI) - d);
+         }
+         return d;
+      };
       const Frame* best = &sp.frames[0];
       for (const Frame& f : sp.frames)
-         if (fabsf(f.value - value) < fabsf(best->value - value))
+         if (dist(f) < dist(*best))
             best = &f;
       const float x0 = best->x / s_bakedW * 2.f - 1.f, x1 = (best->x + best->w) / s_bakedW * 2.f - 1.f;
       const float yTop = 1.f - best->y / s_bakedH * 2.f, yBot = 1.f - (best->y + best->h) / s_bakedH * 2.f;
@@ -492,6 +520,26 @@ void Render(RenderView* view, bool runGameLogic)
    Renderer* const r = g_pplayer->m_renderer.get();
    RenderDevice* const rd = r->m_renderDevice;
    RenderTarget* const out = view->GetOutput();
+
+   // Test only (PLAY2D_PROVA_GRIGLIA): balls held still on a grid of the playfield, to look at how they are covered
+   static vector<std::pair<Ball*, Vertex3Ds>> s_test;
+   static bool s_testDone = false;
+   if (!s_testDone && std::getenv("PLAY2D_PROVA_GRIGLIA"))
+   {
+      s_testDone = true;
+      const PinTable* const t = g_pplayer->m_ptable;
+      for (float fy : { 0.08f, 0.16f, 0.24f, 0.32f, 0.42f, 0.55f, 0.7f })
+         for (float fx : { 0.12f, 0.27f, 0.42f, 0.57f, 0.72f, 0.87f })
+         {
+            const Vertex3Ds pos(t->m_left + (t->m_right - t->m_left) * fx, t->m_top + (t->m_bottom - t->m_top) * fy, 25.f);
+            s_test.push_back({ g_pplayer->CreateBall(pos.x, pos.y, pos.z, 0.f, 0.f, 0.f, 25.f, 1.f), pos });
+         }
+   }
+   for (auto& [b, pos] : s_test)
+   {
+      b->SetPosition(pos);
+      b->SetVelocity(vec3(0.f, 0.f, 0.f));
+   }
 
    s_order = 1000000.f;
    rd->SetRenderTarget("Play2D"s, out, false, true);
