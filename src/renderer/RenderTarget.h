@@ -49,6 +49,9 @@ public:
 #if defined(ENABLE_BGFX)
    bgfx::FrameBufferHandle GetCoreFrameBuffer() const { return m_framebuffer; }
    bgfx::TextureFormat::Enum GetCoreColorFormat() const { return m_colorFormat; }
+   bgfx::TextureHandle GetCoreColorTexture() const { return m_color_tex; } // Export2D
+   bgfx::TextureHandle GetCoreDepthTexture() const { return m_depth_tex; } // Export2D
+   bgfx::TextureFormat::Enum GetCoreDepthFormat() const { return m_depthFormat; } // Export2D
    static void OnFrameFlushed() { current_render_target = nullptr; current_render_layer = 0; }
 #elif defined(ENABLE_OPENGL)
    GLuint GetCoreFrameBuffer() const { return m_framebuffer; }

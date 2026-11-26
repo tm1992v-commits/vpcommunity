@@ -31,6 +31,7 @@
 #endif
 
 #include "RenderDevice.h"
+#include "renderer/Export2D.h"
 #include "RenderCommand.h"
 #include "Shader.h"
 #include "VRDevice.h"
@@ -2512,6 +2513,7 @@ void RenderDevice::SubmitAndFlipFrame(bool present)
    m_texMan.OnFrameStats(bgfx::getStats());
    if (present)
       m_lastPresentFrameIdx = frameIdx;
+   Export2D::OnFrameSubmitted(frameIdx);
    ResetActiveView();
 }
 #endif

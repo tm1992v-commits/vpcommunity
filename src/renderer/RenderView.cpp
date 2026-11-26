@@ -11,6 +11,7 @@
 #include "parts/pintable.h"
 #include "physics/cabinet/NudgeHandler.h"
 #include "renderer/RenderCommand.h"
+#include "renderer/Export2D.h"
 #include "renderer/RenderDevice.h"
 #include "renderer/RenderPass.h"
 #include "renderer/RenderProbe.h"
@@ -965,6 +966,7 @@ void RenderView::RenderStatics()
       if (m_staticPrepassAccumCount >= STATIC_PRERENDER_ITERATIONS)
       {
          PLOGI << "Static PreRender done"; // For profiling
+         Export2D::RequestCapture(rd, m_staticPrepassRT, m_mvp);
          // Delete buffers: we won't need them anymore since static AO was baked in the accumulated render and dynamic AO is disabled in this mode
          if (useStaticAO)
             rd->AddEndOfFrameCmd([this]() { ReleaseAORenderTargets(); });

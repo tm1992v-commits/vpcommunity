@@ -249,6 +249,8 @@ set(VPX_SOURCES
    src/renderer/MeshBuffer.h
    src/renderer/Renderable.h
    src/renderer/Renderer.cpp
+   src/renderer/Export2D.cpp
+   src/renderer/Export2D.h
    src/renderer/Renderer.h
    src/renderer/RenderDevice.cpp
    src/renderer/RenderDevice.h
