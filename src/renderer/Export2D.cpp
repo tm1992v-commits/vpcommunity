@@ -15,6 +15,7 @@
 #include "renderer/RenderDevice.h"
 #include "renderer/RenderTarget.h"
 #include "renderer/Texture.h"
+#include "utils/BiffWriter.h"
 
 #include <cstdlib>
 #include <fstream>
@@ -66,6 +67,74 @@ const std::filesystem::path& GetOutputFolder()
 {
    IsEnabled();
    return s_folder;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Fingerprints of the asset register: tell which baked images must be redone after a change of the table
+
+static constexpr uint64_t FNV_START = 1469598103934665603ull;
+
+static uint64_t Fnv(const void* data, size_t size, uint64_t h = FNV_START)
+{
+   const uint8_t* const p = static_cast<const uint8_t*>(data);
+   for (size_t i = 0; i < size; i++)
+      h = (h ^ p[i]) * 1099511628211ull;
+   return h;
+}
+
+static string HexId(uint64_t h)
+{
+   char buf[17];
+   snprintf(buf, sizeof(buf), "%016llx", (unsigned long long)h);
+   return buf;
+}
+
+// The table as designed (the played one may be a shallow copy the script modifies)
+static PinTable* DesignTable()
+{
+   PinTable* const t = g_pplayer ? g_pplayer->m_ptable : nullptr;
+   return (t && t->m_liveBaseTable) ? t->m_liveBaseTable : t;
+}
+
+// Fingerprint of a part = its data as written in the .vpx + the original data of the images and materials it names.
+// A name found by mistake inside other data only adds data to the fingerprint (a redo too many, never one missing).
+static string PartFingerprint(const string& name)
+{
+   PinTable* const table = DesignTable();
+   if (!table)
+      return {};
+   IEditable* part = nullptr;
+   for (IEditable* p : table->GetParts())
+      if (p->GetName() == name)
+         part = p;
+   if (!part)
+      return {};
+   InMemStream stream;
+   BiffWriter writer(&stream, nullptr);
+   part->Save(writer, false);
+   uint64_t h = Fnv(stream.Data(), stream.Size());
+   const string bytes(reinterpret_cast<const char*>(stream.Data()), stream.Size());
+   for (const Texture* img : table->GetImageList())
+      if (!img->GetName().empty() && bytes.find(img->GetName()) != string::npos)
+      {
+         h = Fnv(img->GetName().data(), img->GetName().size(), h);
+         h = Fnv(img->GetFileRaw(), img->GetFileSize(), h);
+      }
+   for (Material* mat : table->GetMaterialList())
+      if (!mat->m_name.empty() && bytes.find(mat->m_name) != string::npos)
+      {
+         InMemStream ms;
+         BiffWriter mw(&ms, nullptr);
+         mat->Save(mw, false);
+         h = Fnv(ms.Data(), ms.Size(), h);
+      }
+   return HexId(h);
+}
+
+static string ScriptFingerprint()
+{
+   const PinTable* const table = DesignTable();
+   return table ? HexId(Fnv(table->m_script_text.data(), table->m_script_text.size())) : string();
 }
 
 #if defined(ENABLE_BGFX)
