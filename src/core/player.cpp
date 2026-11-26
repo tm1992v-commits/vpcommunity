@@ -1768,7 +1768,7 @@ void Player::SetCabinetAutoFitMode(int mode)
    if (m_cabinetAutoFitMode != 0 && m_ptable->GetViewMode() == ViewSetupID::BG_FULLSCREEN)
    {
       Vertex3Ds playerPos(m_ptable->GetSettings().GetPlayer_ScreenPlayerX(), m_ptable->GetSettings().GetPlayer_ScreenPlayerY(), m_ptable->GetSettings().GetPlayer_ScreenPlayerZ());
-      m_ptable->GetViewSetup().SetWindowAutofit(m_ptable, playerPos, m_renderer->GetDisplayAspectRatio() / (1.f - RenderView::GetPlayfieldTopBand(m_ptable)), m_cabinetAutoFitPos, m_cabinetAutoFitMode == 2, [](string) { });
+      m_ptable->GetViewSetup().SetWindowAutofit(m_ptable, playerPos, m_renderer->GetDisplayAspectRatio() / (1.f - RenderView::GetPlayfieldTopBand(m_ptable)), m_cabinetAutoFitPos, m_cabinetAutoFitMode == 2, m_cabinetAutoFitMode == 3, [](string) { });
    }
 }
 
@@ -1778,7 +1778,7 @@ void Player::SetCabinetAutoFitPos(float pos)
    if (m_cabinetAutoFitMode == 1 && m_ptable->GetViewMode() == ViewSetupID::BG_FULLSCREEN)
    {
       Vertex3Ds playerPos(m_ptable->GetSettings().GetPlayer_ScreenPlayerX(), m_ptable->GetSettings().GetPlayer_ScreenPlayerY(), m_ptable->GetSettings().GetPlayer_ScreenPlayerZ());
-      m_ptable->GetViewSetup().SetWindowAutofit(m_ptable, playerPos, m_renderer->GetDisplayAspectRatio() / (1.f - RenderView::GetPlayfieldTopBand(m_ptable)), m_cabinetAutoFitPos, m_cabinetAutoFitMode == 2, [](string) { });
+      m_ptable->GetViewSetup().SetWindowAutofit(m_ptable, playerPos, m_renderer->GetDisplayAspectRatio() / (1.f - RenderView::GetPlayfieldTopBand(m_ptable)), m_cabinetAutoFitPos, m_cabinetAutoFitMode == 2, m_cabinetAutoFitMode == 3, [](string) { });
    }
 }
 

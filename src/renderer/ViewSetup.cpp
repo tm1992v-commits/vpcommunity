@@ -47,7 +47,7 @@ vec3 ViewSetup::GetPlayerPositionFromViewPos(const PinTable* const table, const 
    return VPUTOCM(rotx.MultiplyVectorNoPerspective(view));
 }
 
-void ViewSetup::SetWindowAutofit(const PinTable* const table, const vec3& playerPos, const float aspect, const float flipperPos, const bool allowNonUniformStretch, const std::function<void(string)>& glassNotification)
+void ViewSetup::SetWindowAutofit(const PinTable* const table, const vec3& playerPos, const float aspect, const float flipperPos, const bool allowNonUniformStretch, const bool fitWholeTable, const std::function<void(string)>& glassNotification)
 {
    const Settings& settings = table->GetSettings(); 
    const float screenWidth = settings.GetPlayer_ScreenWidth();
@@ -89,7 +89,16 @@ void ViewSetup::SetWindowAutofit(const PinTable* const table, const vec3& player
 
    SetViewPosFromPlayerPosition(table, playerPos, table->GetSettings().GetPlayer_ScreenInclination());
 
-   if (allowNonUniformStretch)
+   if (fitWholeTable)
+   {
+      // Export2D: the whole table (apron included) is visible, without stretch. Scale 1 fits the table height on the
+      // screen; when the table is then wider than the screen, it is scaled down (from the bottom center) to fit the width.
+      // The screen proportion comes from the output aspect (single portrait screen, square pixels).
+      const float widthFit = (aspect < 1.f ? aspect : 1.f / aspect) * (table->GetHeight() / table->GetTableWidth());
+      mSceneScaleX = mSceneScaleY = min(widthFit, 1.f);
+      mViewVOfs = 0.f;
+   }
+   else if (allowNonUniformStretch)
    {
       // Vertical stretch (non uniform scale) to fit the table on screen, without any vertical offset
       mViewVOfs = 0.f;

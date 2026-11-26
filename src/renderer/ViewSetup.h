@@ -32,6 +32,7 @@ public:
    vec3 GetPlayerPositionFromViewPos(const PinTable* const table, const float screenInclination);
 
    void SetWindowAutofit(const PinTable* const table, const vec3& playerPos, const float aspect, const float flipperPos, const bool allowNonUniformStretch,
+      const bool fitWholeTable /* Export2D: uniform scale, whole table visible */,
       const std::function<void(string)>& glassNotification);
 
    float GetRealToVirtualScale(const PinTable* const table) const;
