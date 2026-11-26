@@ -6,6 +6,7 @@
 #include "Export2D.h"
 
 #include "core/player.h"
+#include "parts/ball.h"
 #include "parts/flipper.h"
 #include "parts/light.h"
 #include "parts/primitive.h"
@@ -194,6 +195,11 @@ static std::vector<SpriteGroup> s_groups;
 static std::vector<Primitive*> s_primitives;
 static std::map<IEditable*, std::pair<float, float>> s_flipperAngles; // original start / end angles
 static std::vector<Light*> s_lights;
+static std::vector<Vertex3Ds> s_ballPos; // ball baking positions (playfield)
+static Ball* s_bakeBall = nullptr;
+static std::vector<float> s_firstSnapshot;   // primitives at the start of the sprite phase
+static std::vector<bool> s_everMoved;        // primitives that moved at any time during the baking (never in the rest layer)
+static constexpr int WAIT_PROBE = 30;        // probes wait longer: scripts may move decorations from timers
 static int s_waitFrames = 0;
 static constexpr int WAIT_FRAMES = 4; // frames for the script to follow the new state before capturing
 static bool s_retrying = false;       // the current job came out empty once and is being redone, waiting longer
@@ -261,6 +267,26 @@ static std::vector<float> SnapshotPrimitives()
    return v;
 }
 
+static void TrackMovingPrimitives()
+{
+   const std::vector<float> now = SnapshotPrimitives();
+   if (s_firstSnapshot.size() != now.size())
+   {
+      s_firstSnapshot = now;
+      s_everMoved.assign(s_primitives.size(), false);
+      return;
+   }
+   for (size_t i = 0; i < s_primitives.size(); i++)
+      if (!s_everMoved[i])
+         for (int k = 0; k < 16; k++)
+            if (fabsf(now[i * 16 + k] - s_firstSnapshot[i * 16 + k]) > 1e-4f)
+            {
+               s_everMoved[i] = true;
+               PLOGI << "Export2D: primitive '" << s_primitives[i]->GetName() << "' moves during the baking";
+               break;
+            }
+}
+
 static void BuildJobs()
 {
    s_jobs.clear();
@@ -283,8 +309,11 @@ static void BuildJobs()
       const int g = (int)s_groups.size();
       s_groups.push_back({ part, {}, {} });
       // Probes at rest and fully up, then the images
-      s_jobs.push_back({ part, part->GetName(), "flipper"s, -1, a0, g });
-      s_jobs.push_back({ part, part->GetName(), "flipper"s, -1, a1, g });
+      for (int rep = 0; rep < 2; rep++)
+      {
+         s_jobs.push_back({ part, part->GetName(), "flipper"s, -1, a0, g });
+         s_jobs.push_back({ part, part->GetName(), "flipper"s, -1, a1, g });
+      }
       for (int k = 0; k < s_stepsFlipper; k++)
          s_jobs.push_back({ part, part->GetName(), "flipper"s, k, a0 + (a1 - a0) * (float)k / (float)(s_stepsFlipper - 1), g });
    }
@@ -308,6 +337,20 @@ static void BuildJobs()
             s_groups.push_back({ part, {}, { part } });
             s_jobs.push_back({ part, part->GetName(), "luce"s, 0, 1.f, g });
          }
+   // Ball: the real VPX ball (metal, reflections) at a grid of playfield positions
+   s_ballPos.clear();
+   {
+      const PinTable* const t = g_pplayer->m_ptable;
+      const float fx[3] = { 0.3f, 0.5f, 0.7f }, fy[6] = { 0.15f, 0.3f, 0.45f, 0.6f, 0.75f, 0.88f };
+      for (float y : fy)
+         for (float x : fx)
+         {
+            s_ballPos.push_back(Vertex3Ds(t->m_left + (t->m_right - t->m_left) * x, t->m_top + (t->m_bottom - t->m_top) * y, 25.f));
+            const int g = (int)s_groups.size();
+            s_groups.push_back({ t->GetParts()[0], {}, {} });
+            s_jobs.push_back({ t->GetParts()[0], "palla"s, "palla"s, (int)s_ballPos.size() - 1, (float)(s_ballPos.size() - 1), g });
+         }
+   }
    s_jobIdx = 0;
    s_spritesJson = "{\n  \"formato_versione\": 1,\n  \"larghezza\": " + std::to_string(s_width) + ",\n  \"altezza\": " + std::to_string(s_height) + ",\n  \"sprite\": [\n";
    std::error_code ec;
@@ -330,7 +373,12 @@ static void ApplyJobState(const SpriteJob& job)
       hf->m_flipperMover.m_angularMomentum = 0.f;
    }
    for (Light* light : s_lights)
-      light->m_export2DIntensity = (job.kind == "luce" && light == job.part) ? light->m_d.m_intensity * light->m_d.m_intensity_scale : 0.f;
+      light->m_export2DIntensity = job.kind == "palla" ? -1.f : (job.kind == "luce" && light == job.part) ? light->m_d.m_intensity * light->m_d.m_intensity_scale : 0.f;
+   if (job.kind == "palla" && s_bakeBall)
+   {
+      s_bakeBall->SetPosition(s_ballPos[job.step]);
+      s_bakeBall->SetVelocity(vec3(0.f, 0.f, 0.f));
+   }
 }
 
 static void ResolveGroup(SpriteGroup& grp)
@@ -338,12 +386,23 @@ static void ResolveGroup(SpriteGroup& grp)
    grp.drawn.clear();
    if (static_cast<Flipper*>(grp.part)->m_d.m_visible)
       grp.drawn.push_back(grp.part);
-   if (grp.probes.size() == 2)
+   const Flipper* const flipper = static_cast<const Flipper*>(grp.part);
+   const float reach = std::max(flipper->m_d.m_FlipperRadiusMax, flipper->m_d.m_FlipperRadius) + 2.f * flipper->m_d.m_BaseRadius;
+   if (grp.probes.size() >= 2)
       for (size_t i = 0; i < s_primitives.size(); i++)
       {
+         // Linked: changes between any 'down' probe (even index) and any 'up' probe (odd index)
          bool moved = false;
-         for (int k = 0; k < 16; k++)
-            moved |= fabsf(grp.probes[0][i * 16 + k] - grp.probes[1][i * 16 + k]) > 1e-4f;
+         for (size_t a = 0; a < grp.probes.size(); a += 2)
+            for (size_t b = 1; b < grp.probes.size(); b += 2)
+               for (int k = 0; k < 16; k++)
+                  moved |= fabsf(grp.probes[a][i * 16 + k] - grp.probes[b][i * 16 + k]) > 1e-4f;
+         // Fallback: a primitive that moves during the baking and sits on the flipper pivot (script timers may miss the probes)
+         if (!moved && i < s_everMoved.size() && s_everMoved[i])
+         {
+            const Vertex3Ds& pp = s_primitives[i]->m_d.m_vPosition;
+            moved = sqrtf(sqrf(pp.x - flipper->m_d.m_Center.x) + sqrf(pp.y - flipper->m_d.m_Center.y)) < reach;
+         }
          if (moved)
          {
             grp.drawn.push_back(s_primitives[i]);
@@ -399,6 +458,12 @@ void BeforeRender()
       SpriteGroup& grp = s_groups[job.group];
       if (job.step == 0 && job.kind == "flipper")
          ResolveGroup(grp);
+      if (job.kind == "palla")
+      {
+         if (!s_bakeBall)
+            s_bakeBall = g_pplayer->CreateBall(s_ballPos[job.step].x, s_ballPos[job.step].y, s_ballPos[job.step].z, 0.f, 0.f, 0.f, 25.f, 1.f);
+         grp.drawn = { s_bakeBall };
+      }
       if (job.kind == "riposo")
       {
          // Every part except balls, flippers with their decorations, lights and flashers (drawn live or baked apart)
@@ -409,6 +474,9 @@ void BeforeRender()
             if (t == eItemBall || t == eItemFlipper || t == eItemLight || t == eItemFlasher)
                continue;
             bool linked = false;
+            for (size_t i = 0; i < s_primitives.size(); i++)
+               if (s_primitives[i] == part && i < s_everMoved.size() && s_everMoved[i])
+                  linked = true; // moving primitive: never frozen in the rest layer
             for (const SpriteGroup& other : s_groups)
                if (other.part->GetItemType() == eItemFlipper && std::find(other.drawn.begin(), other.drawn.end(), part) != other.drawn.end())
                   linked = true;
@@ -420,12 +488,13 @@ void BeforeRender()
       s_onlyPart = job.part;
       s_drawn = job.step < 0 ? std::vector<IEditable*> { job.part } : grp.drawn;
       ApplyJobState(job);
-      s_waitFrames = WAIT_FRAMES;
+      s_waitFrames = job.step < 0 ? WAIT_PROBE : WAIT_FRAMES;
       s_sphase = SPhase::Capturing;
    }
    else if (s_sphase == SPhase::Capturing && s_sReadyFrame == UINT32_MAX && !s_captureFrame)
    {
       const SpriteJob& job = s_jobs[s_jobIdx];
+      TrackMovingPrimitives();
       ApplyJobState(job);
       if (--s_waitFrames > 0)
          return;
@@ -576,6 +645,14 @@ static bool SaveSprite(const SpriteJob& job, bool allowEmpty)
       WriteRaw(s_folder / file, out);
    }
    std::ostringstream e;
+   if (job.kind == "palla")
+   {
+      const Vertex3Ds& bp = s_ballPos[job.step];
+      e << (s_spritesWritten++ ? ",\n" : "") << "    {\"nome\": \"palla\", \"tipo\": \"palla\", \"passo\": " << job.step << ", \"valore\": " << job.value << ", \"bx\": " << bp.x << ", \"by\": " << bp.y
+        << ", \"x\": " << x0 << ", \"y\": " << y0 << ", \"w\": " << cw << ", \"h\": " << ch << ", \"file\": \"" << (cw ? file : "") << "\"}";
+      s_spritesJson += e.str();
+      return true;
+   }
    e << (s_spritesWritten++ ? ",\n" : "") << "    {\"nome\": \"" << job.name << "\", \"tipo\": \"" << job.kind << "\", \"passo\": " << job.step << ", \"valore\": " << job.value
      << ", \"x\": " << x0 << ", \"y\": " << y0 << ", \"w\": " << cw << ", \"h\": " << ch << ", \"file\": \"" << (cw ? file : "") << "\"}";
    s_spritesJson += e.str();

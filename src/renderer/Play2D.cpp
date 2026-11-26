@@ -41,6 +41,7 @@ static float s_bakedW = 1.f, s_bakedH = 1.f; // Pixel size of the baked images (
 struct Frame
 {
    float value, x, y, w, h, u0, v0, u1, v1;
+   float bx = 0.f, by = 0.f; // ball frames: playfield position where the ball was baked
 };
 struct SpritePart
 {
@@ -94,7 +95,7 @@ bool IsReady(PinTable* table)
                for (const auto& jp : j["parti"])
                {
                   const string name = jp.value("nome", ""s);
-                  IEditable* found = nullptr;
+                  IEditable* found = (name == "palla" && !table->GetParts().empty()) ? table->GetParts()[0] : nullptr;
                   for (IEditable* part : table->GetParts())
                      if (part->GetName() == name)
                         found = part;
@@ -103,7 +104,7 @@ bool IsReady(PinTable* table)
                   SpritePart sp { found, jp.value("tipo", ""s), {} };
                   for (const auto& jf : jp["fotogrammi"])
                      sp.frames.push_back({ jf.value("valore", 0.f), jf.value("x", 0.f), jf.value("y", 0.f), jf.value("w", 0.f), jf.value("h", 0.f), jf.value("u0", 0.f),
-                        jf.value("v0", 0.f), jf.value("u1", 0.f), jf.value("v1", 0.f) });
+                        jf.value("v0", 0.f), jf.value("u1", 0.f), jf.value("v1", 0.f), jf.value("bx", 0.f), jf.value("by", 0.f) });
                   if (!sp.frames.empty())
                      s_parts.push_back(std::move(sp));
                }
@@ -170,6 +171,17 @@ static void DrawBall(RenderDevice* rd, const ModelViewProj& mvp, Ball* ball)
    const float rx = fabsf(e.x - c.x);
    const RenderTarget* const out = g_pplayer->m_renderer->GetPrimaryView()->GetOutput();
    const float ry = rx * (float)out->GetWidth() / (float)out->GetHeight();
+   // Baked VPX ball (metal and reflections) closest to the current position, stretched to the current projected size
+   for (const SpritePart& sp : s_parts)
+      if (sp.kind == "palla")
+      {
+         const Frame* best = &sp.frames[0];
+         for (const Frame& f : sp.frames)
+            if (sqrf(f.bx - p.x) + sqrf(f.by - p.y) < sqrf(best->bx - p.x) + sqrf(best->by - p.y))
+               best = &f;
+         DrawQuad(rd, s_atlas, c.x - rx, c.y - ry, c.x + rx, c.y + ry, best->u0, best->v0, best->u1, best->v1);
+         return;
+      }
    DrawQuad(rd, s_palla, c.x - rx, c.y - ry, c.x + rx, c.y + ry);
 }
 
@@ -237,8 +249,8 @@ static void DrawParts(RenderDevice* rd)
    for (const SpritePart& sp : s_parts)
    {
       float value;
-      if (sp.kind == "riposo")
-         continue; // drawn by DrawRestLayer
+      if (sp.kind == "riposo" || sp.kind == "palla")
+         continue; // drawn by DrawRestLayer / DrawBall
       if (sp.kind == "flipper")
       {
          Flipper* const flipper = static_cast<Flipper*>(sp.part);
