@@ -2,6 +2,7 @@
 // Export2D: see Export2D.h
 
 #include "core/stdafx.h"
+#include "renderer/RenderView.h"
 #include "Export2D.h"
 
 #include "core/player.h"
@@ -158,6 +159,7 @@ static void WriteFiles()
    f << "  \"byte_colore\": " << s_colorData.size() << ",\n";
    f << "  \"byte_profondita\": " << s_depthData.size() << ",\n";
    f << "  \"origine_y\": \"" << (bgfx::getCaps()->originBottomLeft ? "basso" : "alto") << "\",\n";
+   f << "  \"fascia_alto\": " << (g_pplayer ? RenderView::GetPlayfieldTopBand(g_pplayer->m_ptable) : 0.f) << ",\n"; // parte alta libera per il tabellone
    WriteMatrix(f, "view", s_view, false);
    WriteMatrix(f, "proj", s_proj, true);
    f << "}\n";

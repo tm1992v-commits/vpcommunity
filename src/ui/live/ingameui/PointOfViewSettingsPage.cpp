@@ -1,6 +1,7 @@
 // license:GPLv3+
 
 #include "core/stdafx.h"
+#include "renderer/RenderView.h"
 #include "PointOfViewSettingsPage.h"
 
 #include "core/player.h"
@@ -125,7 +126,7 @@ void PointOfViewSettingsPage::UpdateDefaults()
          return;
       }
       const bool isFitted = (m_player->m_ptable->GetViewSetup().mViewHOfs == 0.f) && (m_player->m_ptable->GetViewSetup().mSceneScaleY == m_player->m_ptable->GetViewSetup().mSceneScaleX);
-      defViewSetup.SetWindowAutofit(m_player->m_ptable, m_playerPos, m_player->m_renderer->GetDisplayAspectRatio(), 
+      defViewSetup.SetWindowAutofit(m_player->m_ptable, m_playerPos, m_player->m_renderer->GetDisplayAspectRatio() / (1.f - RenderView::GetPlayfieldTopBand(m_player->m_ptable)), 
          m_player->GetCabinetAutoFitPos(), isFitted,
          [this](const string& info) { m_glassNotifId = m_player->m_liveUI->PushNotification(info, 10000, m_glassNotifId); });
    }

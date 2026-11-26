@@ -75,6 +75,7 @@ public:
    int GetDisplayWidth() const; // Playfield display width, taking in consideration stretching applied by some stereo modes
    int GetDisplayHeight() const; // Playfield display height, taking in consideration stretching applied by some stereo modes
    float GetDisplayAspectRatio() const;
+   static float GetPlayfieldTopBand(const PinTable* const table); // Export2D: free band at the top of the playfield window
 
    // Pipeline features (what the view's record performs; replaces the VR desktop render's hardcoded differences)
    void SetRenderScene(const bool render) { m_renderScene = render; }

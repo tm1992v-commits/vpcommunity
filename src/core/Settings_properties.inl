@@ -168,6 +168,7 @@ PropEnum(Player, BGSet, "View Mode"s, "Select between desktop, cabinet or 'full 
 PropEnum(Player, CabinetAutofitMode, "Cabinet Autofit Mode"s, "Select between manual setup, automatic fitting without visual stretch or automatic fitting with table stretching"s, int, 0,
    "Manual"s, "Fit Table"s, "Fit Screen"s);
 PropFloat(Player, CabinetAutofitPos, "Cabinet Autofit Pos"s, "Relative lower flipper bat position when using automatic view fitting (0% for bottom of screen, 100% for top)"s, 0.f, 0.2f, 0.05f);
+PropFloat(Player, PlayfieldTopBand, "Playfield Top Band"s, "Part of the playfield window height kept free at the top for embedded backglass / score view (0 = none); the table is drawn below it"s, 0.f, 0.6f, 0.f);
 
 // Aliasing & sharpening
 PropFloatStepped(Player, AAFactor, "Full Scene Anti Aliasing"s,

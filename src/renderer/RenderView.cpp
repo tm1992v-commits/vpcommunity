@@ -343,6 +343,12 @@ int RenderView::GetDisplayHeight() const
    return (m_renderer->m_stereo3D == STEREO_TB || m_renderer->m_stereo3D == STEREO_INT || m_renderer->m_stereo3D == STEREO_FLIPPED_INT) ? (h * 2) : h;
 }
 
+float RenderView::GetPlayfieldTopBand(const PinTable* const table)
+{
+   const float band = table ? table->GetSettings().GetPlayer_PlayfieldTopBand() : 0.f;
+   return clamp(band, 0.f, 0.6f);
+}
+
 float RenderView::GetDisplayAspectRatio() const { return (float)((double)GetDisplayWidth() / (double)GetDisplayHeight()); }
 
 // Lazily recomputes the tables camera / rotation / scale when its inputs (view setup, view mode,
@@ -371,8 +377,19 @@ void RenderView::EnsureLayout()
    // A view outputting to a sub-rect of its target (editor panes) is framed on its own aspect, not the display's
    int outW = 0, outH = 0;
    GetOutputAreaSize(outW, outH);
-   const float aspect = outW > 0 && outH > 0 ? static_cast<float>(outW) / static_cast<float>(outH) : GetDisplayAspectRatio();
+   float aspect = outW > 0 && outH > 0 ? static_cast<float>(outW) / static_cast<float>(outH) : GetDisplayAspectRatio();
+   // Playfield top band (Export2D): the main view draws the table in the lower part of the output, leaving a band at the
+   // top for the embedded backglass / score view. Framing uses the lower area aspect, then clip space is squeezed down.
+   const float topBand = (m_viewModeOverride == BG_INVALID && IsFullOutputArea()) ? GetPlayfieldTopBand(r->m_table) : 0.f;
+   if (topBand > 0.f)
+      aspect /= 1.f - topBand;
    viewSetup.ComputeMVP(r->m_table, aspect, stereo, m_mvp, vec3(r->m_cam.x, r->m_cam.y, r->m_cam.z), r->m_inc);
+   if (topBand > 0.f)
+   {
+      const Matrix3D squeeze = Matrix3D::MatrixScale(1.f, 1.f - topBand, 1.f) * Matrix3D::MatrixTranslate(0.f, -topBand, 0.f);
+      for (unsigned int eye = 0; eye < m_mvp.m_nEyes; eye++)
+         m_mvp.SetProj(eye, m_mvp.GetProj(eye) * squeeze);
+   }
    for (unsigned int eye = 0; eye < m_mvp.m_nEyes; eye++)
       m_isStaticPrepassDirty |= !(m_mvp.GetView(eye) == m_initialMVP.GetView(eye)) || !(m_mvp.GetProj(eye) == m_initialMVP.GetProj(eye));
    m_initialMVP = m_mvp;
