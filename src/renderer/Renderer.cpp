@@ -1,6 +1,7 @@
 // license:GPLv3+
 
 #include "core/stdafx.h"
+#include "renderer/Export2D.h"
 #include "Renderer.h"
 
 #include "core/VPApp.h"
@@ -1203,6 +1204,8 @@ void Renderer::DrawDynamics(bool onlyBalls)
       for (auto renderable : g_pplayer->m_ptable->GetParts())
       {
          if (isBackdropEdit && !renderable->m_desktopBackdrop)
+            continue;
+         if (Export2D::SkipPart(renderable)) // Export2D sprite baking: reflections only of the baked part
             continue;
          RenderItem(renderable, isNoBackdrop);
       }

@@ -190,6 +190,9 @@ struct SpriteGroup
    IEditable* part;
    std::vector<std::vector<float>> probes; // primitive transforms at the probe states
    std::vector<IEditable*> drawn;          // parts rendered for the images (the part if visible + the linked primitives)
+   // Linked primitives driven by the baking itself (not by the script): their transform at the 'down' and 'up' probes
+   std::vector<size_t> linkIdx;
+   std::vector<std::vector<float>> linkDown, linkUp;
 };
 static std::vector<SpriteGroup> s_groups;
 static std::vector<Primitive*> s_primitives;
@@ -297,6 +300,8 @@ static void BuildJobs()
    for (IEditable* part : g_pplayer->m_ptable->GetParts())
       if (part->GetItemType() == eItemPrimitive)
          s_primitives.push_back(static_cast<Primitive*>(part));
+   // Flippers: first the probes of all of them (early, while the table script surely runs), then the images
+   std::vector<std::pair<IEditable*, int>> flippers;
    for (IEditable* part : g_pplayer->m_ptable->GetParts())
    {
       if (part->GetItemType() != eItemFlipper)
@@ -308,7 +313,8 @@ static void BuildJobs()
       s_flipperAngles[part] = { a0, a1 };
       const int g = (int)s_groups.size();
       s_groups.push_back({ part, {}, {} });
-      // Probes at rest and fully up, then the images
+      flippers.push_back({ part, g });
+      // Probes then images of this flipper (probes all at the start gave worse results: the table script may not run yet)
       for (int rep = 0; rep < 2; rep++)
       {
          s_jobs.push_back({ part, part->GetName(), "flipper"s, -1, a0, g });
@@ -358,6 +364,14 @@ static void BuildJobs()
    PLOGI << "Export2D: " << s_jobs.size() << " sprite jobs, " << s_primitives.size() << " primitives watched";
 }
 
+static void SetPrimitiveTransform(Primitive* p, const float* v)
+{
+   p->m_d.m_vPosition = Vertex3Ds(v[0], v[1], v[2]);
+   p->m_d.m_vSize = Vertex3Ds(v[3], v[4], v[5]);
+   for (int k = 0; k < 9; k++)
+      p->m_d.m_aRotAndTra[k] = v[6 + k];
+}
+
 static void ApplyJobState(const SpriteJob& job)
 {
    // Every flipper at rest, the baked one held at the job angle: start = end = angle, so that the physics keeps it there
@@ -374,6 +388,20 @@ static void ApplyJobState(const SpriteJob& job)
    }
    for (Light* light : s_lights)
       light->m_export2DIntensity = job.kind == "palla" ? -1.f : (job.kind == "luce" && light == job.part) ? light->m_d.m_intensity * light->m_d.m_intensity_scale : 0.f;
+   // Flipper image: the linked decorations are placed by the baking, interpolated between their 'down' and 'up' states
+   if (job.kind == "flipper" && job.step >= 0)
+   {
+      const SpriteGroup& grp = s_groups[job.group];
+      const auto& ang = s_flipperAngles[job.part];
+      const float t = ang.second != ang.first ? (job.value - ang.first) / (ang.second - ang.first) : 0.f;
+      for (size_t n = 0; n < grp.linkIdx.size(); n++)
+      {
+         float v[16];
+         for (int k = 0; k < 16; k++)
+            v[k] = grp.linkDown[n][k] + (grp.linkUp[n][k] - grp.linkDown[n][k]) * t;
+         SetPrimitiveTransform(s_primitives[grp.linkIdx[n]], v);
+      }
+   }
    if (job.kind == "palla" && s_bakeBall)
    {
       s_bakeBall->SetPosition(s_ballPos[job.step]);
@@ -405,6 +433,20 @@ static void ResolveGroup(SpriteGroup& grp)
          }
          if (moved)
          {
+            // Probe pair where it changed: drives the decoration during the images
+            for (size_t a = 0; a + 1 < grp.probes.size(); a += 2)
+            {
+               bool d = false;
+               for (int k = 0; k < 16; k++)
+                  d |= fabsf(grp.probes[a][i * 16 + k] - grp.probes[a + 1][i * 16 + k]) > 1e-4f;
+               if (d)
+               {
+                  grp.linkIdx.push_back(i);
+                  grp.linkDown.emplace_back(grp.probes[a].begin() + i * 16, grp.probes[a].begin() + i * 16 + 16);
+                  grp.linkUp.emplace_back(grp.probes[a + 1].begin() + i * 16, grp.probes[a + 1].begin() + i * 16 + 16);
+                  break;
+               }
+            }
             grp.drawn.push_back(s_primitives[i]);
             PLOGI << "Export2D: primitive '" << s_primitives[i]->GetName() << "' moves with '" << grp.part->GetName() << "'";
          }
