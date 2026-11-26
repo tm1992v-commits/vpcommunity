@@ -196,6 +196,7 @@ static std::map<IEditable*, std::pair<float, float>> s_flipperAngles; // origina
 static std::vector<Light*> s_lights;
 static int s_waitFrames = 0;
 static constexpr int WAIT_FRAMES = 4; // frames for the script to follow the new state before capturing
+static bool s_retrying = false;       // the current job came out empty once and is being redone, waiting longer
 
 enum class SPhase { Off, Build, Ready, Capturing, Done };
 static SPhase s_sphase = SPhase::Off;
@@ -489,13 +490,14 @@ void AfterDynamics(RenderDevice* rd, RenderTarget* rt)
       });
 }
 
-static void SaveSprite(const SpriteJob& job)
+// Returns false (and writes nothing) when the image is empty and allowEmpty is false
+static bool SaveSprite(const SpriteJob& job, bool allowEmpty)
 {
    const int w = s_sWidth, h = s_sHeight;
    if (w != s_width || h != s_height || s_sColorFormat != bgfx::TextureFormat::RGBA16F)
    {
       PLOGE << "Export2D: sprite buffer " << w << "x" << h << " " << FormatName(s_sColorFormat) << " does not match the static prepass, skipped";
-      return;
+      return true;
    }
    const int band = g_pplayer ? (int)((float)h * RenderView::GetPlayfieldTopBand(g_pplayer->m_ptable) + 0.5f) : 0;
    const bool flipY = bgfx::getCaps()->originBottomLeft;
@@ -543,6 +545,14 @@ static void SaveSprite(const SpriteJob& job)
          }
       }
    }
+   if (x1 < x0 && !allowEmpty)
+      return false;
+   if (x1 < x0 && job.kind == "luce")
+   {
+      const Light* const l = static_cast<const Light*>(job.part);
+      PLOGI << "Export2D: empty light '" << job.name << "' intensity " << l->m_d.m_intensity << " scale " << l->m_d.m_intensity_scale << " current " << l->m_currentIntensity
+            << " locked " << l->m_lockedByLS << " bulb " << l->m_d.m_BulbLight << " visible " << l->m_d.m_visible;
+   }
    const string file = "sprite/" + job.name + "_" + std::to_string(job.step) + ".bin";
    int cw = 0, ch = 0;
    if (x1 >= x0)
@@ -569,6 +579,7 @@ static void SaveSprite(const SpriteJob& job)
    e << (s_spritesWritten++ ? ",\n" : "") << "    {\"nome\": \"" << job.name << "\", \"tipo\": \"" << job.kind << "\", \"passo\": " << job.step << ", \"valore\": " << job.value
      << ", \"x\": " << x0 << ", \"y\": " << y0 << ", \"w\": " << cw << ", \"h\": " << ch << ", \"file\": \"" << (cw ? file : "") << "\"}";
    s_spritesJson += e.str();
+   return true;
 }
 
 static void OnSpriteFrameSubmitted(uint32_t frameIdx)
@@ -576,8 +587,17 @@ static void OnSpriteFrameSubmitted(uint32_t frameIdx)
    std::lock_guard lock(s_mutex);
    if (s_sphase != SPhase::Capturing || s_sReadyFrame == UINT32_MAX || frameIdx < s_sReadyFrame)
       return;
-   SaveSprite(s_jobs[s_jobIdx]);
+   const SpriteJob& job = s_jobs[s_jobIdx];
    s_sReadyFrame = UINT32_MAX;
+   if (!SaveSprite(job, s_retrying || job.kind != "luce"))
+   {
+      // Empty light: redo it once, waiting longer (state changes may need a few more frames to show)
+      s_retrying = true;
+      s_waitFrames = WAIT_FRAMES * 4;
+      PLOGI << "Export2D: light '" << job.name << "' empty, retrying";
+      return;
+   }
+   s_retrying = false;
    s_jobIdx++;
    s_sphase = SPhase::Ready;
 }
