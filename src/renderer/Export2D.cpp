@@ -794,6 +794,390 @@ static bool CheckRegister()
    return redo.empty();
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// Final export (step 'esporta', only after a successful check): writes the folder read by the 2D runtime (Play2D) from
+// the baked steps, without baking anything again. Same result as the first prototype script cuoci_2d.py.
+
+static std::filesystem::path FinalFolder()
+{
+   if (const char* const v = std::getenv("VPX_EXPORT2D_USCITA"); v && *v)
+      return std::filesystem::path(v);
+   const std::filesystem::path t = DesignTable()->m_filename;
+   return t.parent_path() / (t.stem().string() + "_2d");
+}
+
+static bool ReadBinary(const std::filesystem::path& p, std::vector<uint8_t>& out, size_t expected)
+{
+   std::ifstream f(p, std::ios::binary | std::ios::ate);
+   if (!f)
+      return false;
+   const size_t n = (size_t)f.tellg();
+   if (n != expected)
+      return false;
+   out.resize(n);
+   f.seekg(0);
+   f.read(reinterpret_cast<char*>(out.data()), (std::streamsize)n);
+   return (bool)f;
+}
+
+// Linear HDR color -> 8 bits sRGB (Reinhard, as the preview). TODO: the same tonemap as VPX
+static void Tonemap(const float* c, uint8_t* o)
+{
+   for (int k = 0; k < 3; k++)
+   {
+      float v = std::max(c[k], 0.f);
+      v = v / (1.f + v);
+      v = v <= 0.0031308f ? v * 12.92f : 1.055f * std::pow(v, 1.f / 2.4f) - 0.055f;
+      o[k] = (uint8_t)std::clamp(v * 255.f + 0.5f, 0.f, 255.f);
+   }
+}
+
+// 4x4 inverse (row major), Gauss-Jordan with partial pivoting
+static bool Invert4(const double* m, double* inv)
+{
+   double a[4][8];
+   for (int i = 0; i < 4; i++)
+      for (int j = 0; j < 8; j++)
+         a[i][j] = j < 4 ? m[i * 4 + j] : (j - 4 == i ? 1.0 : 0.0);
+   for (int c = 0; c < 4; c++)
+   {
+      int piv = c;
+      for (int r = c + 1; r < 4; r++)
+         if (fabs(a[r][c]) > fabs(a[piv][c]))
+            piv = r;
+      if (fabs(a[piv][c]) < 1e-30)
+         return false;
+      if (piv != c)
+         for (int j = 0; j < 8; j++)
+            std::swap(a[c][j], a[piv][j]);
+      const double d = a[c][c];
+      for (int j = 0; j < 8; j++)
+         a[c][j] /= d;
+      for (int r = 0; r < 4; r++)
+         if (r != c)
+         {
+            const double f = a[r][c];
+            for (int j = 0; j < 8; j++)
+               a[r][j] -= f * a[c][j];
+         }
+   }
+   for (int i = 0; i < 4; i++)
+      for (int j = 0; j < 4; j++)
+         inv[i * 4 + j] = a[i][j + 4];
+   return true;
+}
+
+static bool SavePng(const std::filesystem::path& p, int w, int h, const uint8_t* rgba)
+{
+   auto tex = BaseTexture::Create(w, h, BaseTexture::SRGBA);
+   if (!tex)
+      return false;
+   memcpy(tex->data(), rgba, (size_t)w * h * 4);
+   return tex->Save(p);
+}
+
+static bool BakeFinal()
+{
+   constexpr float soglia = 60.f; // height above which the old 'sopra' layer covers the ball (kept for old runtimes)
+   nlohmann::json info;
+   try
+   {
+      std::ifstream f(s_folder / "fondo.json");
+      info = nlohmann::json::parse(f);
+   }
+   catch (const std::exception&)
+   {
+      PLOGE << "Export2D: fondo.json not readable";
+      return false;
+   }
+   const int W = info.value("larghezza", 0), H = info.value("altezza", 0);
+   if (W <= 0 || H <= 0 || info.value("formato_colore", ""s) != "RGBA16F" || info.value("formato_profondita", ""s) != "D32F")
+   {
+      PLOGE << "Export2D: unsupported static prepass format";
+      return false;
+   }
+   std::vector<uint8_t> colRaw, depRaw;
+   if (!ReadBinary(s_folder / "fondo_colore.bin", colRaw, (size_t)W * H * 8) || !ReadBinary(s_folder / "fondo_profondita.bin", depRaw, (size_t)W * H * 4))
+   {
+      PLOGE << "Export2D: static prepass files missing or with a wrong size";
+      return false;
+   }
+   const bool bottom = info.value("origine_y", "alto"s) == "basso";
+   const size_t N = (size_t)W * H;
+   // Screen rows from the top
+   std::vector<float> lin(N * 3), dep(N);
+   for (int y = 0; y < H; y++)
+      for (int x = 0; x < W; x++)
+      {
+         const size_t si = (size_t)(bottom ? H - 1 - y : y) * W + x, di = (size_t)y * W + x;
+         const uint16_t* const c = reinterpret_cast<const uint16_t*>(colRaw.data()) + si * 4;
+         for (int k = 0; k < 3; k++)
+            lin[di * 3 + k] = HalfToFloat(c[k]);
+         dep[di] = reinterpret_cast<const float*>(depRaw.data())[si];
+      }
+   colRaw.clear();
+   depRaw.clear();
+   std::vector<uint8_t> rgba(N * 4);
+   for (size_t i = 0; i < N; i++)
+   {
+      Tonemap(&lin[i * 3], &rgba[i * 4]);
+      rgba[i * 4 + 3] = 255;
+   }
+
+   // Table coordinates of each pixel: inverse of view * projection (row vector convention, as VPX)
+   double V[16], P[16], VP[16], inv[16], invV[16];
+   for (int k = 0; k < 16; k++)
+   {
+      V[k] = info["view"][k].get<double>();
+      P[k] = info["proj"][k].get<double>();
+   }
+   for (int i = 0; i < 4; i++)
+      for (int j = 0; j < 4; j++)
+      {
+         VP[i * 4 + j] = 0.0;
+         for (int k = 0; k < 4; k++)
+            VP[i * 4 + j] += V[i * 4 + k] * P[k * 4 + j];
+      }
+   if (!Invert4(VP, inv) || !Invert4(V, invV))
+   {
+      PLOGE << "Export2D: camera matrices not invertible";
+      return false;
+   }
+   auto point = [&inv, W, H](int x, int y, double z, double* out)
+   {
+      const double X = (x + 0.5) / W * 2.0 - 1.0, Y = 1.0 - (y + 0.5) / H * 2.0;
+      double q[4];
+      for (int j = 0; j < 4; j++)
+         q[j] = X * inv[j] + Y * inv[4 + j] + z * inv[8 + j] + inv[12 + j];
+      for (int k = 0; k < 3; k++)
+         out[k] = q[k] / q[3];
+   };
+   // Depth convention: [0,1] -> NDC [-1,1] (OpenGL) or already [0,1] (D3D/Vulkan): the one putting the playfield at ~0
+   bool gl;
+   {
+      const int cx = W / 2, cy = (int)(H * 0.6);
+      const double d = dep[(size_t)cy * W + cx];
+      double pg[3], pd[3];
+      point(cx, cy, d * 2.0 - 1.0, pg);
+      point(cx, cy, d, pd);
+      gl = fabs(pg[2]) < fabs(pd[2]);
+   }
+   const double cam[3] = { invV[12] / invV[15], invV[13] / invV[15], invV[14] / invV[15] };
+   std::vector<float> height(N), dist(N);
+   std::vector<uint8_t> empty(N);
+   for (int y = 0; y < H; y++)
+      for (int x = 0; x < W; x++)
+      {
+         const size_t i = (size_t)y * W + x;
+         double p[3];
+         point(x, y, gl ? dep[i] * 2.0 - 1.0 : (double)dep[i], p);
+         empty[i] = dep[i] >= 0.999999f;
+         height[i] = (float)p[2];
+         dist[i] = empty[i] ? 1e9f : (float)sqrt((p[0] - cam[0]) * (p[0] - cam[0]) + (p[1] - cam[1]) * (p[1] - cam[1]) + (p[2] - cam[2]) * (p[2] - cam[2]));
+      }
+
+   // Ball sprite (ours): steel sphere 128x128 with a soft edge
+   std::vector<uint8_t> ball(128 * 128 * 4);
+   {
+      const int n = 128;
+      float l[3] = { -0.4f, -0.6f, 0.7f };
+      const float ll = sqrtf(l[0] * l[0] + l[1] * l[1] + l[2] * l[2]);
+      for (float& v : l)
+         v /= ll;
+      for (int y = 0; y < n; y++)
+         for (int x = 0; x < n; x++)
+         {
+            const float u = (x + 0.5f) / n * 2.f - 1.f, v = (y + 0.5f) / n * 2.f - 1.f, r2 = u * u + v * v;
+            const float nz = sqrtf(std::clamp(1.f - r2, 0.f, 1.f));
+            const float dif = std::clamp(u * l[0] + v * l[1] + nz * l[2], 0.f, 1.f);
+            const float base = 0.25f + 0.55f * dif + 0.9f * std::pow(dif, 40.f) + 0.15f * (1.f - nz);
+            uint8_t* const o = &ball[((size_t)y * n + x) * 4];
+            o[0] = o[1] = (uint8_t)std::clamp(base * 255.f, 0.f, 255.f);
+            o[2] = (uint8_t)std::clamp(base * 1.03f * 255.f, 0.f, 255.f);
+            o[3] = (uint8_t)(std::clamp((1.f - sqrtf(r2)) * n / 2.f, 0.f, 1.f) * 255.f);
+         }
+   }
+
+   // Sprites of the steps: 8 bits images (parts at rest fused in the table, lights as additive images)
+   struct Img
+   {
+      nlohmann::json e;
+      int y0, w, h;
+      std::vector<uint8_t> px; // RGBA8
+   };
+   std::vector<Img> imgs;
+   for (const char* const passo : { "palette", "luci", "pezzi", "palla" })
+   {
+      nlohmann::json list;
+      try
+      {
+         std::ifstream f(s_folder / ("sprite_"s + passo + ".json"));
+         list = nlohmann::json::parse(f);
+      }
+      catch (const std::exception&)
+      {
+         PLOGE << "Export2D: sprite_" << passo << ".json not readable";
+         return false;
+      }
+      for (const auto& e : list["sprite"])
+      {
+         const int w = e.value("w", 0), h = e.value("h", 0);
+         if (!w || !h)
+            continue;
+         std::vector<uint8_t> raw;
+         if (!ReadBinary(s_folder / e.value("file", ""s), raw, (size_t)w * h * 8))
+         {
+            PLOGE << "Export2D: sprite file " << e.value("file", ""s) << " missing or with a wrong size";
+            return false;
+         }
+         const int x0 = e.value("x", 0);
+         const int y0 = bottom ? H - (e.value("y", 0) + h) : e.value("y", 0);
+         const string kind = e.value("tipo", ""s);
+         if (kind == "palla" && !(0.8f < (float)w / (float)h && (float)w / (float)h < 1.25f))
+            continue; // baked ball covered by something
+         Img img { e, y0, w, h, std::vector<uint8_t>((size_t)w * h * 4, 0) };
+         uint8_t maxAdd = 0;
+         for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++)
+            {
+               const uint16_t* const c = reinterpret_cast<const uint16_t*>(raw.data()) + ((size_t)(bottom ? h - 1 - y : y) * w + x) * 4;
+               const float cf[3] = { HalfToFloat(c[0]), HalfToFloat(c[1]), HalfToFloat(c[2]) };
+               uint8_t t[3];
+               Tonemap(cf, t);
+               uint8_t* const o = &img.px[((size_t)y * w + x) * 4];
+               if (HalfToFloat(c[3]) <= 0.5f)
+               {
+                  if (kind != "luce" && kind != "riposo")
+                     memcpy(o, t, 3); // transparent, but with its color: no dark fringe when the image is filtered
+                  continue;
+               }
+               const size_t ti = (size_t)(y0 + y) * W + (x0 + x);
+               if (kind == "riposo")
+                  memcpy(&rgba[ti * 4], t, 3); // never changes in the 2D game: fused in the table
+               else if (kind == "luce")
+               {
+                  uint8_t pre[3];
+                  Tonemap(&lin[ti * 3], pre);
+                  for (int k = 0; k < 3; k++)
+                  {
+                     o[k] = (uint8_t)std::max(0, (int)t[k] - (int)pre[k]);
+                     maxAdd = std::max(maxAdd, o[k]);
+                  }
+                  o[3] = 255;
+               }
+               else
+               {
+                  memcpy(o, t, 3);
+                  o[3] = 255;
+               }
+            }
+         if (kind == "riposo" || (kind == "luce" && maxAdd < 3))
+            continue;
+         imgs.push_back(std::move(img));
+      }
+   }
+
+   // Atlas: shelves 2048 wide, tallest images first
+   constexpr int LARG = 2048;
+   std::stable_sort(imgs.begin(), imgs.end(), [](const Img& a, const Img& b) { return a.h > b.h; });
+   std::vector<std::pair<int, int>> pos;
+   int ax = 0, ay = 0, rip = 0;
+   for (const Img& im : imgs)
+   {
+      if (ax + im.w + 2 > LARG)
+      {
+         ax = 0;
+         ay += rip + 2;
+         rip = 0;
+      }
+      pos.push_back({ ax, ay });
+      ax += im.w + 2;
+      rip = std::max(rip, im.h);
+   }
+   const int AH = std::max(ay + rip, 1);
+   std::vector<uint8_t> atlas((size_t)LARG * AH * 4, 0);
+   std::vector<std::pair<string, string>> order;
+   std::map<std::pair<string, string>, nlohmann::json> frames;
+   for (size_t n = 0; n < imgs.size(); n++)
+   {
+      const Img& im = imgs[n];
+      for (int y = 0; y < im.h; y++)
+         memcpy(&atlas[((size_t)(pos[n].second + y) * LARG + pos[n].first) * 4], &im.px[(size_t)y * im.w * 4], (size_t)im.w * 4);
+      nlohmann::json fr;
+      fr["valore"] = im.e.value("valore", 0.f);
+      fr["x"] = im.e.value("x", 0);
+      fr["y"] = im.y0;
+      fr["w"] = im.w;
+      fr["h"] = im.h;
+      fr["u0"] = (double)pos[n].first / LARG;
+      fr["v0"] = (double)pos[n].second / AH;
+      fr["u1"] = (double)(pos[n].first + im.w) / LARG;
+      fr["v1"] = (double)(pos[n].second + im.h) / AH;
+      if (im.e.value("tipo", ""s) == "palla")
+      {
+         fr["bx"] = im.e.value("bx", 0.f);
+         fr["by"] = im.e.value("by", 0.f);
+      }
+      const std::pair<string, string> key { im.e.value("nome", ""s), im.e.value("tipo", ""s) };
+      if (!frames.count(key))
+         order.push_back(key);
+      frames[key].push_back(fr);
+   }
+   nlohmann::json parti = nlohmann::json::array();
+   for (const auto& key : order)
+   {
+      nlohmann::json fr = frames[key];
+      std::stable_sort(fr.begin(), fr.end(), [](const nlohmann::json& a, const nlohmann::json& b) { return a["valore"].get<float>() < b["valore"].get<float>(); });
+      parti.push_back({ { "nome", key.first }, { "tipo", key.second }, { "fotogrammi", fr } });
+   }
+
+   // Old 'sopra' layer (height threshold), kept for runtimes without the exact cover
+   const float band = info.value("fascia_alto", 0.f);
+   std::vector<uint8_t> sopra = rgba;
+   for (size_t i = 0; i < N; i++)
+      sopra[i * 4 + 3] = (height[i] > soglia && !empty[i]) ? 255 : 0;
+   for (const Img& im : imgs)
+      if (im.e.value("tipo", ""s) != "luce")
+         for (int y = 0; y < im.h; y++)
+            for (int x = 0; x < im.w; x++)
+               if (im.px[((size_t)y * im.w + x) * 4 + 3])
+                  sopra[((size_t)(im.y0 + y) * W + im.e.value("x", 0) + x) * 4 + 3] = 0;
+   const int bandRows = (int)std::lround(H * band);
+   for (int y = 0; y < std::min(bandRows, H); y++)
+      for (int x = 0; x < W; x++)
+         sopra[((size_t)y * W + x) * 4 + 3] = 0;
+
+   // Write the final folder
+   const std::filesystem::path out = FinalFolder();
+   std::error_code ec;
+   std::filesystem::create_directories(out, ec);
+   bool ok = SavePng(out / "fondo.png", W, H, rgba.data()) && SavePng(out / "sopra.png", W, H, sopra.data()) && SavePng(out / "palla.png", 128, 128, ball.data());
+   if (!imgs.empty())
+      ok = ok && SavePng(out / "atlas.png", LARG, AH, atlas.data());
+   {
+      std::ofstream f(out / "distanza.bin", std::ios::binary | std::ios::trunc);
+      f.write(reinterpret_cast<const char*>(dist.data()), (std::streamsize)(N * sizeof(float)));
+      ok = ok && (bool)f;
+   }
+   nlohmann::json j;
+   j["formato_versione"] = 1;
+   j["larghezza"] = W;
+   j["altezza"] = H;
+   j["soglia_sopra"] = soglia;
+   j["camera"] = { cam[0], cam[1], cam[2] };
+   j["inv_vp"] = std::vector<double>(inv, inv + 16);
+   j["z_vicino"] = gl ? -1.0 : 0.0;
+   j["fascia_alto"] = band;
+   j["parti"] = parti;
+   {
+      std::ofstream f(out / "play2d.json", std::ios::trunc);
+      f << j.dump(2) << "\n";
+      ok = ok && (bool)f;
+   }
+   PLOGI << "Export2D: final 2D folder " << (ok ? "written to " : "NOT written (error) to ") << PathToUTF8(out) << " (" << imgs.size() << " images of " << parti.size() << " parts)";
+   return ok;
+}
+
 static void FinishSprites()
 {
    for (auto& [passo, json] : s_spritesJson)
@@ -1148,8 +1532,8 @@ void OnFrameSubmitted(uint32_t frameIdx)
    s_colorTex = s_depthTex = BGFX_INVALID_HANDLE;
    if (s_passo == "esporta" || s_passo == "fondo")
    {
-      if (s_passo == "esporta")
-         CheckRegister();
+      if (s_passo == "esporta" && CheckRegister())
+         BakeFinal();
       else
          UpdateRegister();
       if (g_pplayer)
