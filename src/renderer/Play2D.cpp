@@ -233,6 +233,8 @@ static void DrawParts(RenderDevice* rd)
    for (const SpritePart& sp : s_parts)
    {
       float value;
+      if (sp.kind == "riposo")
+         continue; // drawn by DrawRestLayer
       if (sp.kind == "flipper")
       {
          Flipper* const flipper = static_cast<Flipper*>(sp.part);
@@ -242,7 +244,7 @@ static void DrawParts(RenderDevice* rd)
          value = hf->m_flipperMover.m_angleCur;
       }
       else
-         continue;
+         continue; // lights are drawn by DrawLights
       const Frame* best = &sp.frames[0];
       for (const Frame& f : sp.frames)
          if (fabsf(f.value - value) < fabsf(best->value - value))
@@ -251,6 +253,53 @@ static void DrawParts(RenderDevice* rd)
       const float yTop = 1.f - best->y / s_bakedH * 2.f, yBot = 1.f - (best->y + best->h) / s_bakedH * 2.f;
       DrawQuad(rd, s_atlas, x0, yBot, x1, yTop, best->u0, best->v0, best->u1, best->v1);
    }
+}
+
+// Moving parts at rest (bumpers, targets, toys...) baked in one layer, over the static table
+static void DrawRestLayer(RenderDevice* rd)
+{
+   for (const SpritePart& sp : s_parts)
+      if (sp.kind == "riposo")
+      {
+         const Frame& fr = sp.frames[0];
+         DrawQuad(rd, s_atlas, fr.x / s_bakedW * 2.f - 1.f, 1.f - (fr.y + fr.h) / s_bakedH * 2.f, (fr.x + fr.w) / s_bakedW * 2.f - 1.f, 1.f - fr.y / s_bakedH * 2.f, fr.u0, fr.v0, fr.u1, fr.v1);
+      }
+}
+
+// Baked lights: additive images, scaled by the current light intensity given by VPX (same sequences, blinks and fades)
+static void DrawLights(RenderDevice* rd)
+{
+   if (!s_atlas.sampler)
+      return;
+   Shader* const sh = rd->m_DMDShader;
+   sh->SetTechnique(ShaderTechnique::basic_noDMD);
+   sh->SetTexture(ShaderUniform::tex_sprite, s_atlas.sampler, SamplerFilter::SF_BILINEAR, SamplerAddressMode::SA_CLAMP, SamplerAddressMode::SA_CLAMP);
+   sh->SetVector(ShaderUniform::glassArea, 0.f, 0.f, 1.f, 1.f);
+   sh->SetVector(ShaderUniform::glassPad, 0.f, 0.f, 0.f, 0.f);
+   rd->SetRenderState(RenderState::SRCBLEND, RenderState::SRC_ALPHA);
+   rd->SetRenderState(RenderState::DESTBLEND, RenderState::ONE);
+   for (const SpritePart& sp : s_parts)
+   {
+      if (sp.kind != "luce")
+         continue;
+      const Light* const light = static_cast<const Light*>(sp.part);
+      const float full = light->m_d.m_intensity * light->m_d.m_intensity_scale;
+      const float f = full > 0.f ? std::min(light->m_currentIntensity / full, 1.f) : 0.f;
+      if (f < 0.004f)
+         continue;
+      const Frame& fr = sp.frames[0];
+      const float x0 = fr.x / s_bakedW * 2.f - 1.f, x1 = (fr.x + fr.w) / s_bakedW * 2.f - 1.f;
+      const float yTop = 1.f - fr.y / s_bakedH * 2.f, yBot = 1.f - (fr.y + fr.h) / s_bakedH * 2.f;
+      const Vertex3D_NoTex2 v[4] = {
+         { x1, yTop, 0.f, 0.f, 0.f, 1.f, fr.u1, fr.v0 },
+         { x0, yTop, 0.f, 0.f, 0.f, 1.f, fr.u0, fr.v0 },
+         { x1, yBot, 0.f, 0.f, 0.f, 1.f, fr.u1, fr.v1 },
+         { x0, yBot, 0.f, 0.f, 0.f, 1.f, fr.u0, fr.v1 } };
+      const vec4 c(1.f, 1.f, 1.f, f);
+      sh->SetVector(ShaderUniform::vColor_Intensity, &c);
+      rd->DrawTexturedQuad(sh, v);
+   }
+   rd->SetRenderState(RenderState::DESTBLEND, RenderState::INVSRC_ALPHA);
 }
 
 // Flashers drawn live as projected textured quads (no lighting): current image, color, opacity and blend mode
@@ -318,6 +367,8 @@ void Render(RenderView* view, bool runGameLogic)
 
    // Static table (already lit and tonemapped on the PC)
    DrawQuad(rd, s_fondo, -1.f, -1.f, 1.f, 1.f);
+   DrawRestLayer(rd);
+   DrawLights(rd);
    DrawParts(rd);
 
    // Balls on the playfield level go under the 'sopra' layer, balls on ramps over it

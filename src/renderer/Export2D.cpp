@@ -7,6 +7,7 @@
 
 #include "core/player.h"
 #include "parts/flipper.h"
+#include "parts/light.h"
 #include "parts/primitive.h"
 #include "physics/hitflipper.h"
 #include "math/ModelViewProj.h"
@@ -192,6 +193,7 @@ struct SpriteGroup
 static std::vector<SpriteGroup> s_groups;
 static std::vector<Primitive*> s_primitives;
 static std::map<IEditable*, std::pair<float, float>> s_flipperAngles; // original start / end angles
+static std::vector<Light*> s_lights;
 static int s_waitFrames = 0;
 static constexpr int WAIT_FRAMES = 4; // frames for the script to follow the new state before capturing
 
@@ -264,6 +266,7 @@ static void BuildJobs()
    s_groups.clear();
    s_primitives.clear();
    s_flipperAngles.clear();
+   s_lights.clear();
    for (IEditable* part : g_pplayer->m_ptable->GetParts())
       if (part->GetItemType() == eItemPrimitive)
          s_primitives.push_back(static_cast<Primitive*>(part));
@@ -284,6 +287,26 @@ static void BuildJobs()
       for (int k = 0; k < s_stepsFlipper; k++)
          s_jobs.push_back({ part, part->GetName(), "flipper"s, k, a0 + (a1 - a0) * (float)k / (float)(s_stepsFlipper - 1), g });
    }
+   // All the other moving parts (bumpers, targets, toys, kickers...) at rest, in one layer (lights off)
+   if (!g_pplayer->m_ptable->GetParts().empty())
+   {
+      const int g = (int)s_groups.size();
+      s_groups.push_back({ g_pplayer->m_ptable->GetParts()[0], {}, {} });
+      s_jobs.push_back({ g_pplayer->m_ptable->GetParts()[0], "riposo"s, "riposo"s, 0, 0.f, g });
+   }
+   // Lights: each one alone at full intensity (all the others off), as an additive image over the static table
+   if (const char* const v = std::getenv("VPX_EXPORT2D_LUCI"); !(v && *v == '0'))
+      for (IEditable* part : g_pplayer->m_ptable->GetParts())
+         if (part->GetItemType() == eItemLight)
+         {
+            Light* const light = static_cast<Light*>(part);
+            s_lights.push_back(light);
+            if (!light->m_d.m_visible)
+               continue;
+            const int g = (int)s_groups.size();
+            s_groups.push_back({ part, {}, { part } });
+            s_jobs.push_back({ part, part->GetName(), "luce"s, 0, 1.f, g });
+         }
    s_jobIdx = 0;
    s_spritesJson = "{\n  \"formato_versione\": 1,\n  \"larghezza\": " + std::to_string(s_width) + ",\n  \"altezza\": " + std::to_string(s_height) + ",\n  \"sprite\": [\n";
    std::error_code ec;
@@ -305,6 +328,8 @@ static void ApplyJobState(const SpriteJob& job)
       hf->m_flipperMover.m_angleSpeed = 0.f;
       hf->m_flipperMover.m_angularMomentum = 0.f;
    }
+   for (Light* light : s_lights)
+      light->m_export2DIntensity = (job.kind == "luce" && light == job.part) ? light->m_d.m_intensity * light->m_d.m_intensity_scale : 0.f;
 }
 
 static void ResolveGroup(SpriteGroup& grp)
@@ -338,12 +363,16 @@ static void FinishSprites()
    s_sColorTex = s_sDepthTex = BGFX_INVALID_HANDLE;
    s_onlyPart = nullptr;
    s_drawn.clear();
+   for (Light* light : s_lights)
+      light->m_export2DIntensity = -1.f;
    PLOGI << "Export2D: sprites saved (" << s_jobs.size() << ")";
    if (g_pplayer)
       g_pplayer->SetCloseState(Player::CS_CLOSE_APP);
 }
 
 bool IsBakingSprites() { return s_onlyPart != nullptr; }
+
+bool IsBakingLight() { return s_onlyPart != nullptr && s_onlyPart->GetItemType() == eItemLight; }
 
 bool SkipPart(IEditable* part) { return s_onlyPart != nullptr && std::find(s_drawn.begin(), s_drawn.end(), part) == s_drawn.end(); }
 
@@ -367,8 +396,26 @@ void BeforeRender()
       }
       const SpriteJob& job = s_jobs[s_jobIdx];
       SpriteGroup& grp = s_groups[job.group];
-      if (job.step == 0)
+      if (job.step == 0 && job.kind == "flipper")
          ResolveGroup(grp);
+      if (job.kind == "riposo")
+      {
+         // Every part except balls, flippers with their decorations, lights and flashers (drawn live or baked apart)
+         grp.drawn.clear();
+         for (IEditable* part : g_pplayer->m_ptable->GetParts())
+         {
+            const ItemTypeEnum t = part->GetItemType();
+            if (t == eItemBall || t == eItemFlipper || t == eItemLight || t == eItemFlasher)
+               continue;
+            bool linked = false;
+            for (const SpriteGroup& other : s_groups)
+               if (other.part->GetItemType() == eItemFlipper && std::find(other.drawn.begin(), other.drawn.end(), part) != other.drawn.end())
+                  linked = true;
+            if (!linked)
+               grp.drawn.push_back(part);
+         }
+         PLOGI << "Export2D: rest layer with " << grp.drawn.size() << " parts";
+      }
       s_onlyPart = job.part;
       s_drawn = job.step < 0 ? std::vector<IEditable*> { job.part } : grp.drawn;
       ApplyJobState(job);
@@ -463,7 +510,30 @@ static void SaveSprite(const SpriteJob& job)
       for (int x = 0; x < w; x++)
       {
          const size_t i = (size_t)y * w + x;
-         if (DepthValue(s_sDepthData.data(), s_sDepthFormat, i) < s_prepassDepth[i] - 1e-6f)
+         bool inPart;
+         if (job.kind == "riposo")
+         {
+            // Moving parts at rest: in front of the static table, or changing its color (transparent parts)
+            const uint16_t* const a = reinterpret_cast<const uint16_t*>(s_sColorData.data() + i * 8);
+            const uint16_t* const b = reinterpret_cast<const uint16_t*>(s_colorData.data() + i * 8);
+            float d = 0.f;
+            for (int k = 0; k < 3; k++)
+               d = std::max(d, fabsf(HalfToFloat(a[k]) - HalfToFloat(b[k])));
+            inPart = DepthValue(s_sDepthData.data(), s_sDepthFormat, i) < s_prepassDepth[i] - 1e-6f || d > 0.004f;
+         }
+         else if (job.kind == "luce")
+         {
+            // Light: the pixels it brightens (difference with the static prepass color)
+            const uint16_t* const a = reinterpret_cast<const uint16_t*>(s_sColorData.data() + i * 8);
+            const uint16_t* const b = reinterpret_cast<const uint16_t*>(s_colorData.data() + i * 8);
+            float d = 0.f;
+            for (int k = 0; k < 3; k++)
+               d = std::max(d, HalfToFloat(a[k]) - HalfToFloat(b[k]));
+            inPart = d > 0.004f;
+         }
+         else
+            inPart = DepthValue(s_sDepthData.data(), s_sDepthFormat, i) < s_prepassDepth[i] - 1e-6f;
+         if (inPart)
          {
             mask[i] = 1;
             x0 = std::min(x0, x);

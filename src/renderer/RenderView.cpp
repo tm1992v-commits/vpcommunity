@@ -1076,7 +1076,7 @@ void RenderView::RenderDynamics()
    r->m_render_mask = IsUsingStaticPrepass() ? Renderer::DYNAMIC_ONLY : Renderer::DEFAULT;
    // Export2D runtime test: only balls and flippers are drawn each frame, over the static prepass
    const int play2D = (m_viewModeOverride == BG_INVALID && IsUsingStaticPrepass()) ? r->m_table->GetSettings().GetPlayer_Play2DMode() : 0;
-   if (!isBackdropEdit && play2D == 0 && !Export2D::IsBakingSprites())
+   if (!isBackdropEdit && play2D == 0 && (!Export2D::IsBakingSprites() || Export2D::IsBakingLight()))
       DrawBulbLightBuffer();
    for (auto renderable : g_pplayer->m_ptable->GetParts())
    {

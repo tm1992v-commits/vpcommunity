@@ -210,6 +210,12 @@ void Light::UpdateAnimation(const float diff_time_msec)
    if (m_inPlayState == (float)LightStateBlinking)
       UpdateBlinker(g_pplayer->m_time_msec);
 
+   if (m_export2DIntensity >= 0.f) // Export2D sprite baking holds the light at a given intensity
+   {
+      m_currentIntensity = m_export2DIntensity;
+      return;
+   }
+
    const float m_previousIntensity = m_currentIntensity;
 
    const float lightState = (m_inPlayState == (float)LightStateBlinking) ? (float)(m_d.m_rgblinkpattern[m_iblinkframe] == '1') : m_inPlayState;

@@ -156,6 +156,7 @@ public:
    // Live data
    float m_inPlayState; // 0..1 is modulated from off to on, 2 is blinking
    float m_currentIntensity;
+   float m_export2DIntensity = -1.f; // Export2D sprite baking: forced intensity (< 0 = normal behavior)
    double m_currentFilamentTemperature;
    float m_surfaceHeight;
    bool  m_lockedByLS = false;
