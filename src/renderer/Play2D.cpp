@@ -1,0 +1,234 @@
+// license:GPLv3+
+// Play2D: see Play2D.h
+
+#include "core/stdafx.h"
+#include "Play2D.h"
+
+#include "core/player.h"
+#include "parts/ball.h"
+#include "parts/pintable.h"
+#include "renderer/RenderDevice.h"
+#include "renderer/Renderer.h"
+#include "renderer/RenderView.h"
+#include "renderer/Texture.h"
+
+#include <chrono>
+#include <fstream>
+#include <sstream>
+
+namespace Play2D
+{
+
+struct Layer
+{
+   Texture* tex = nullptr;
+   std::shared_ptr<Sampler> sampler;
+};
+
+static PinTable* s_table = nullptr;
+static int s_state = -1; // -1 not tried, 0 missing, 1 ready
+static Layer s_fondo, s_sopra, s_palla;
+static float s_soglia = 60.f; // Height (VPU) above which a ball is drawn over the 'sopra' layer
+
+static void LoadLayer(Layer& l, const std::filesystem::path& p)
+{
+   if (!std::filesystem::exists(p))
+      return;
+   l.tex = Texture::CreateFromFile(p);
+   if (l.tex)
+      l.sampler = g_pplayer->m_renderer->m_renderDevice->m_texMan.LoadTexture(l.tex, true /* keep the baked 8 bits values as they are */);
+   PLOGI << "Play2D: loaded " << PathToUTF8(p) << (l.sampler ? "" : " (FAILED)");
+}
+
+static float ReadJsonFloat(const string& json, const string& key, float def)
+{
+   const size_t k = json.find("\"" + key + "\"");
+   if (k == string::npos)
+      return def;
+   const size_t c = json.find(':', k);
+   return c == string::npos ? def : std::strtof(json.c_str() + c + 1, nullptr);
+}
+
+bool IsReady(PinTable* table)
+{
+   if (table != s_table)
+   {
+      Release();
+      s_table = table;
+   }
+   if (s_state < 0)
+   {
+      s_state = 0;
+      const std::filesystem::path tablePath = table->m_filename;
+      const std::filesystem::path folder = tablePath.parent_path() / (tablePath.stem().string() + "_2d");
+      if (std::filesystem::exists(folder / "fondo.png"))
+      {
+         std::ifstream f(folder / "play2d.json");
+         std::stringstream ss;
+         ss << f.rdbuf();
+         s_soglia = ReadJsonFloat(ss.str(), "soglia_sopra", s_soglia);
+         LoadLayer(s_fondo, folder / "fondo.png");
+         LoadLayer(s_sopra, folder / "sopra.png");
+         LoadLayer(s_palla, folder / "palla.png");
+         s_state = s_fondo.sampler ? 1 : 0;
+      }
+      PLOGI << "Play2D: baked folder " << PathToUTF8(folder) << (s_state ? " ready" : " not found, normal 3D rendering");
+   }
+   return s_state == 1;
+}
+
+void Release()
+{
+   for (Layer* l : { &s_fondo, &s_sopra, &s_palla })
+   {
+      if (l->tex && g_pplayer && g_pplayer->m_renderer)
+         g_pplayer->m_renderer->m_renderDevice->m_texMan.UnloadTexture(l->tex);
+      delete l->tex;
+      l->tex = nullptr;
+      l->sampler = nullptr;
+   }
+   s_state = -1;
+   s_table = nullptr;
+}
+
+// Textured quad in clip space ([-1,1], y up), with alpha blending
+static void DrawQuad(RenderDevice* rd, const Layer& l, float x0, float y0, float x1, float y1)
+{
+   if (!l.sampler)
+      return;
+   const Vertex3D_NoTex2 v[4] = {
+      { x1, y1, 0.f, 0.f, 0.f, 1.f, 1.f, 0.f },
+      { x0, y1, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f },
+      { x1, y0, 0.f, 0.f, 0.f, 1.f, 1.f, 1.f },
+      { x0, y0, 0.f, 0.f, 0.f, 1.f, 0.f, 1.f } };
+   Shader* const sh = rd->m_DMDShader;
+   const vec4 white(1.f, 1.f, 1.f, 1.f);
+   sh->SetVector(ShaderUniform::vColor_Intensity, &white);
+   sh->SetTechnique(ShaderTechnique::basic_noDMD);
+   sh->SetTexture(ShaderUniform::tex_sprite, l.sampler, SamplerFilter::SF_BILINEAR, SamplerAddressMode::SA_CLAMP, SamplerAddressMode::SA_CLAMP);
+   sh->SetVector(ShaderUniform::glassArea, 0.f, 0.f, 1.f, 1.f);
+   sh->SetVector(ShaderUniform::glassPad, 0.f, 0.f, 0.f, 0.f);
+   rd->DrawTexturedQuad(sh, v);
+}
+
+static void DrawBall(RenderDevice* rd, const ModelViewProj& mvp, Ball* ball)
+{
+   const vec3& p = ball->GetPosition();
+   const float r = ball->GetRadius();
+   Vertex3Ds c(p.x, p.y, p.z), e(p.x + r, p.y, p.z);
+   mvp.GetModelViewProj(0).MultiplyVector(c);
+   mvp.GetModelViewProj(0).MultiplyVector(e);
+   const float rx = fabsf(e.x - c.x);
+   const RenderTarget* const out = g_pplayer->m_renderer->GetPrimaryView()->GetOutput();
+   const float ry = rx * (float)out->GetWidth() / (float)out->GetHeight();
+   DrawQuad(rd, s_palla, c.x - rx, c.y - ry, c.x + rx, c.y + ry);
+}
+
+// Plain colored quad in clip space (no texture)
+static void DrawRect(RenderDevice* rd, float x0, float y0, float x1, float y1, const vec4& color)
+{
+   const Vertex3D_NoTex2 v[4] = {
+      { x1, y1, 0.f, 0.f, 0.f, 1.f, 1.f, 0.f },
+      { x0, y1, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f },
+      { x1, y0, 0.f, 0.f, 0.f, 1.f, 1.f, 1.f },
+      { x0, y0, 0.f, 0.f, 0.f, 1.f, 0.f, 1.f } };
+   Shader* const sh = rd->m_DMDShader;
+   sh->SetVector(ShaderUniform::vColor_Intensity, &color);
+   sh->SetTechnique(ShaderTechnique::basic_noDMD_notex);
+   sh->SetVector(ShaderUniform::glassArea, 0.f, 0.f, 1.f, 1.f);
+   sh->SetVector(ShaderUniform::glassPad, 0.f, 0.f, 0.f, 0.f);
+   rd->DrawTexturedQuad(sh, v);
+}
+
+// Tiny FPS counter: 7 segment digits made of plain quads, averaged every half second (almost free to draw)
+static void DrawFPS(RenderDevice* rd, const RenderTarget* out)
+{
+   using clock = std::chrono::steady_clock;
+   static clock::time_point s_start = clock::now();
+   static int s_frames = 0, s_fps = 0;
+   s_frames++;
+   const double dt = std::chrono::duration<double>(clock::now() - s_start).count();
+   if (dt >= 0.5)
+   {
+      s_fps = (int)(s_frames / dt + 0.5);
+      s_frames = 0;
+      s_start = clock::now();
+   }
+   // Segments: a(top) b(top right) c(bottom right) d(bottom) e(bottom left) f(top left) g(middle)
+   static const unsigned char seg[10] = { 0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F };
+   const float px = 2.f / (float)out->GetWidth(), py = 2.f / (float)out->GetHeight(); // one pixel in clip space
+   const float w = 18.f * px, h = 32.f * py, t = 4.f * px, ty = 4.f * py, gap = 8.f * px;
+   const vec4 color = s_fps >= 55 ? vec4(0.f, 1.f, 0.f, 1.f) : s_fps >= 30 ? vec4(1.f, 0.8f, 0.f, 1.f) : vec4(1.f, 0.f, 0.f, 1.f);
+   const string txt = std::to_string(std::min(s_fps, 999));
+   float x = -1.f + 12.f * px;
+   const float top = 1.f - 12.f * py;
+   DrawRect(rd, x - 6.f * px, top - h - 6.f * py, x + (float)txt.size() * (w + gap) + 2.f * px, top + 6.f * py, vec4(0.f, 0.f, 0.f, 0.6f));
+   for (char ch : txt)
+   {
+      const unsigned char m = seg[ch - '0'];
+      const float l = x, r = x + w, yt = top, ym = top - h * 0.5f, yb = top - h;
+      if (m & 0x01) DrawRect(rd, l, yt - ty, r, yt, color);
+      if (m & 0x02) DrawRect(rd, r - t, ym, r, yt, color);
+      if (m & 0x04) DrawRect(rd, r - t, yb, r, ym, color);
+      if (m & 0x08) DrawRect(rd, l, yb, r, yb + ty, color);
+      if (m & 0x10) DrawRect(rd, l, yb, l + t, ym, color);
+      if (m & 0x20) DrawRect(rd, l, ym, l + t, yt, color);
+      if (m & 0x40) DrawRect(rd, l, ym - ty * 0.5f, r, ym + ty * 0.5f, color);
+      x += w + gap;
+   }
+}
+
+void Render(RenderView* view, bool runGameLogic)
+{
+   Renderer* const r = g_pplayer->m_renderer.get();
+   RenderDevice* const rd = r->m_renderDevice;
+   RenderTarget* const out = view->GetOutput();
+
+   rd->SetRenderTarget("Play2D"s, out, false, true);
+   rd->Clear(clearType::TARGET | clearType::ZBUFFER, 0x00000000);
+
+   rd->SetRenderState(RenderState::ZENABLE, RenderState::RS_FALSE);
+   rd->SetRenderState(RenderState::ZWRITEENABLE, RenderState::RS_FALSE);
+   rd->SetRenderState(RenderState::CULLMODE, RenderState::CULL_NONE);
+   rd->SetRenderState(RenderState::ALPHABLENDENABLE, RenderState::RS_TRUE);
+   rd->SetRenderState(RenderState::SRCBLEND, RenderState::SRC_ALPHA);
+   rd->SetRenderState(RenderState::DESTBLEND, RenderState::INVSRC_ALPHA);
+   rd->SetRenderState(RenderState::BLENDOP, RenderState::BLENDOP_ADD);
+
+   // Static table (already lit and tonemapped on the PC)
+   DrawQuad(rd, s_fondo, -1.f, -1.f, 1.f, 1.f);
+
+   // Balls on the playfield level go under the 'sopra' layer, balls on ramps over it
+   const ModelViewProj& mvp = view->GetMVP();
+   for (Ball* ball : g_pplayer->m_vball)
+      if (ball->m_d.m_visible && ball->GetPosition().z < s_soglia)
+         DrawBall(rd, mvp, ball);
+   DrawQuad(rd, s_sopra, -1.f, -1.f, 1.f, 1.f);
+   for (Ball* ball : g_pplayer->m_vball)
+      if (ball->m_d.m_visible && ball->GetPosition().z >= s_soglia)
+         DrawBall(rd, mvp, ball);
+
+   rd->SetRenderState(RenderState::ALPHABLENDENABLE, RenderState::RS_FALSE);
+
+   // Keep latency low: game logic after recording the table
+   if (runGameLogic)
+      g_pplayer->UpdateGameLogic();
+
+   // Embedded backglass / score view in the top band
+   r->RenderEmbeddedAncillaryWindows(out);
+
+   // FPS counter, top left of the band (setting ShowFPS)
+   if (g_pplayer->m_ptable->GetSettings().GetPlayer_ShowFPS() != 0)
+   {
+      rd->SetRenderTarget("Play2D FPS"s, out, true, true);
+      rd->SetRenderState(RenderState::ZENABLE, RenderState::RS_FALSE);
+      rd->SetRenderState(RenderState::CULLMODE, RenderState::CULL_NONE);
+      rd->SetRenderState(RenderState::ALPHABLENDENABLE, RenderState::RS_TRUE);
+      rd->SetRenderState(RenderState::SRCBLEND, RenderState::SRC_ALPHA);
+      rd->SetRenderState(RenderState::DESTBLEND, RenderState::INVSRC_ALPHA);
+      DrawFPS(rd, out);
+      rd->SetRenderState(RenderState::ALPHABLENDENABLE, RenderState::RS_FALSE);
+   }
+}
+
+}

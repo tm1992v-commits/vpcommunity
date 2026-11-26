@@ -168,6 +168,7 @@ PropEnum(Player, BGSet, "View Mode"s, "Select between desktop, cabinet or 'full 
 PropEnum(Player, CabinetAutofitMode, "Cabinet Autofit Mode"s, "Select between manual setup, automatic fitting without visual stretch or automatic fitting with table stretching"s, int, 0,
    "Manual"s, "Fit Table"s, "Fit Screen"s, "Fit Whole Table"s);
 PropFloat(Player, CabinetAutofitPos, "Cabinet Autofit Pos"s, "Relative lower flipper bat position when using automatic view fitting (0% for bottom of screen, 100% for top)"s, 0.f, 0.2f, 0.05f);
+PropInt(Player, Play2DMode, "2D Play Mode"s, "Export2D runtime: 0 = normal, 1 = only draw balls and flippers over the static prepass (performance ceiling test), 2 = lightweight 2D drawing from the baked folder <table>_2d"s, 0, 2, 0);
 PropFloat(Player, PlayfieldTopBand, "Playfield Top Band"s, "Part of the playfield window height kept free at the top for embedded backglass / score view (0 = none); the table is drawn below it"s, 0.f, 0.6f, 0.f);
 
 // Aliasing & sharpening

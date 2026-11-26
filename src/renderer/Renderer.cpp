@@ -1740,6 +1740,13 @@ int Renderer::GetAncillaryWindowRotation(VPXWindowId window) const
    return m_ancillaryWndRotation[window];
 }
 
+void Renderer::RenderEmbeddedAncillaryWindows(RenderTarget* output)
+{
+   m_embeddedRegions.clear();
+   RenderAncillaryWindow(VPXWindowId::VPXWINDOW_Backglass, g_pplayer->m_backglassOutput, output, g_pplayer->m_ancillaryWndRenderers[VPXWindowId::VPXWINDOW_Backglass]);
+   RenderAncillaryWindow(VPXWindowId::VPXWINDOW_ScoreView, g_pplayer->m_scoreViewOutput, output, g_pplayer->m_ancillaryWndRenderers[VPXWindowId::VPXWINDOW_ScoreView]);
+}
+
 void Renderer::SetAncillaryWindowRotation(VPXWindowId window, const int clockwiseDegrees)
 {
    assert(VPXWindowId::VPXWINDOW_Backglass <= window && window <= VPXWindowId::VPXWINDOW_Topper);

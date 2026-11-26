@@ -2,6 +2,7 @@
 
 #include "core/stdafx.h"
 #include "renderer/RenderView.h"
+#include "renderer/Play2D.h"
 
 #include <iomanip>
 #ifdef __EMSCRIPTEN__
@@ -1546,6 +1547,7 @@ Player::~Player()
    if (m_vrDevice)
       m_vrDevice->DiscardVisibilityMask();
    #endif
+   Play2D::Release(); // Export2D runtime images, before the renderer goes
    m_renderer = nullptr;
    m_pluginManager.GetMsgAPI().FlushPendingCallbacks(m_pluginAPI.GetVPXEndPointId());
    LockForegroundWindow(false);

@@ -190,6 +190,8 @@ public:
    // Rotation of an ancillary window content, in clockwise degrees (0, 90, 180 or 270). The playfield rotates through its view setup instead, so this is only defined for the backglass / scoreview / topper windows
    int GetAncillaryWindowRotation(VPXWindowId window) const;
    void SetAncillaryWindowRotation(VPXWindowId window, int clockwiseDegrees);
+   // Export2D runtime (Play2D): draws the embedded backglass / score view into the given output
+   void RenderEmbeddedAncillaryWindows(RenderTarget* output);
    // Content rotation of an ancillary output: an output embedded in the playfield window also turns with the playfield
    int GetAncillaryContentRotation(VPXWindowId window, const VPX::RenderOutput& output) const;
    // Playfield view rotation in the window hosting embedded outputs, to the nearest quarter turn, in clockwise degrees

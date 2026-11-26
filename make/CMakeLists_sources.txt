@@ -251,6 +251,8 @@ set(VPX_SOURCES
    src/renderer/Renderer.cpp
    src/renderer/Export2D.cpp
    src/renderer/Export2D.h
+   src/renderer/Play2D.cpp
+   src/renderer/Play2D.h
    src/renderer/Renderer.h
    src/renderer/RenderDevice.cpp
    src/renderer/RenderDevice.h

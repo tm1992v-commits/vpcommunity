@@ -12,6 +12,7 @@
 #include "physics/cabinet/NudgeHandler.h"
 #include "renderer/RenderCommand.h"
 #include "renderer/Export2D.h"
+#include "renderer/Play2D.h"
 #include "renderer/RenderDevice.h"
 #include "renderer/RenderPass.h"
 #include "renderer/RenderProbe.h"
@@ -1073,11 +1074,15 @@ void RenderView::RenderDynamics()
    const bool isBackdropEdit = m_editorBackdropEdit;
 
    r->m_render_mask = IsUsingStaticPrepass() ? Renderer::DYNAMIC_ONLY : Renderer::DEFAULT;
-   if (!isBackdropEdit)
+   // Export2D runtime test: only balls and flippers are drawn each frame, over the static prepass
+   const int play2D = (m_viewModeOverride == BG_INVALID && IsUsingStaticPrepass()) ? r->m_table->GetSettings().GetPlayer_Play2DMode() : 0;
+   if (!isBackdropEdit && play2D == 0)
       DrawBulbLightBuffer();
    for (auto renderable : g_pplayer->m_ptable->GetParts())
    {
       if (isBackdropEdit && !renderable->m_desktopBackdrop)
+         continue;
+      if (play2D == 1 && renderable->GetItemType() != eItemBall && renderable->GetItemType() != eItemFlipper)
          continue;
       r->RenderItem(renderable, m_noBackdrop);
    }
@@ -2201,6 +2206,20 @@ void RenderView::Render()
    // scene is recorded (editor views the UI visibility, render previews the play startup state)
    if (m_renderOverlay3D)
       g_pplayer->m_liveUI->PrepareScene();
+
+   // Export2D runtime: lightweight 2D frame composed from the images baked on the PC (physics and script unchanged)
+   if (!IsMirror() && !m_editorView && m_viewModeOverride == BG_INVALID && IsFullOutputArea() && r->m_table->GetSettings().GetPlayer_Play2DMode() == 2
+      && Play2D::IsReady(r->m_table))
+   {
+      Play2D::Render(this, m_runGameLogic);
+      if (m_renderLiveUI)
+      {
+         rd->SetRenderTarget("LiveUI"s, GetOutput(), true, true);
+         g_pplayer->m_liveUI->RenderUI();
+      }
+      rd->m_singleLayerRendering = -1;
+      return;
+   }
 
    RenderStatics();
 
