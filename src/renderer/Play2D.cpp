@@ -6,7 +6,9 @@
 
 #include "core/player.h"
 #include "parts/ball.h"
+#include "parts/flasher.h"
 #include "parts/flipper.h"
+#include "parts/light.h"
 #include "physics/hitflipper.h"
 #include "parts/pintable.h"
 #include "renderer/RenderDevice.h"
@@ -47,6 +49,7 @@ struct SpritePart
    vector<Frame> frames; // sorted by value
 };
 static vector<SpritePart> s_parts;
+static vector<Flasher*> s_flashers; // Drawn live: textured quads with the image the script gives them (DMD digits, flasher effects)
 
 static void LoadLayer(Layer& l, const std::filesystem::path& p)
 {
@@ -100,7 +103,10 @@ bool IsReady(PinTable* table)
                   if (!sp.frames.empty())
                      s_parts.push_back(std::move(sp));
                }
-            PLOGI << "Play2D: " << s_parts.size() << " baked moving parts";
+            for (IEditable* part : table->GetParts())
+               if (part->GetItemType() == eItemFlasher)
+                  s_flashers.push_back(static_cast<Flasher*>(part));
+            PLOGI << "Play2D: " << s_parts.size() << " baked moving parts, " << s_flashers.size() << " live flashers";
          }
          catch (const std::exception& e)
          {
@@ -116,6 +122,7 @@ bool IsReady(PinTable* table)
 void Release()
 {
    s_parts.clear();
+   s_flashers.clear();
    for (Layer* l : { &s_fondo, &s_sopra, &s_palla, &s_atlas })
    {
       if (l->tex && g_pplayer && g_pplayer->m_renderer)
@@ -195,11 +202,15 @@ static void DrawFPS(RenderDevice* rd, const RenderTarget* out)
    // Segments: a(top) b(top right) c(bottom right) d(bottom) e(bottom left) f(top left) g(middle)
    static const unsigned char seg[10] = { 0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F };
    const float px = 2.f / (float)out->GetWidth(), py = 2.f / (float)out->GetHeight(); // one pixel in clip space
-   const float w = 18.f * px, h = 32.f * py, t = 4.f * px, ty = 4.f * py, gap = 8.f * px;
+   // Size relative to the output width, so it reads the same on a phone and on a PC window
+   const float k = (float)out->GetWidth() / 450.f;
+   const float w = 14.f * k * px, h = 26.f * k * py, t = 3.5f * k * px, ty = 3.5f * k * py, gap = 6.f * k * px;
    const vec4 color = s_fps >= 55 ? vec4(0.f, 1.f, 0.f, 1.f) : s_fps >= 30 ? vec4(1.f, 0.8f, 0.f, 1.f) : vec4(1.f, 0.f, 0.f, 1.f);
    const string txt = std::to_string(std::min(s_fps, 999));
-   float x = -1.f + 12.f * px;
-   const float top = 1.f - 12.f * py;
+   // Top right corner of the table area (below the band), away from the phone status bar and camera
+   float x = 1.f - (float)txt.size() * (w + gap) - 14.f * k * px;
+   const float band = RenderView::GetPlayfieldTopBand(g_pplayer->m_ptable);
+   const float top = 1.f - 2.f * band - 10.f * k * py;
    DrawRect(rd, x - 6.f * px, top - h - 6.f * py, x + (float)txt.size() * (w + gap) + 2.f * px, top + 6.f * py, vec4(0.f, 0.f, 0.f, 0.6f));
    for (char ch : txt)
    {
@@ -242,6 +253,52 @@ static void DrawParts(RenderDevice* rd)
    }
 }
 
+// Flashers drawn live as projected textured quads (no lighting): current image, color, opacity and blend mode
+static void DrawFlashers(RenderDevice* rd, const ModelViewProj& mvp)
+{
+   Shader* const sh = rd->m_DMDShader;
+   sh->SetTechnique(ShaderTechnique::basic_noDMD);
+   sh->SetVector(ShaderUniform::glassArea, 0.f, 0.f, 1.f, 1.f);
+   sh->SetVector(ShaderUniform::glassPad, 0.f, 0.f, 0.f, 0.f);
+   for (Flasher* fl : s_flashers)
+   {
+      const FlasherData& d = fl->m_d;
+      if (!d.m_isVisible || (fl->m_lockedByLS && !fl->m_inPlayState) || d.m_renderMode != FlasherData::RenderMode::FLASHER || d.m_color == 0)
+         continue;
+      float alpha = (float)d.m_alpha;
+      if (!d.m_szLightmap.empty())
+         if (const Light* const lm = g_pplayer->m_ptable->GetLight(d.m_szLightmap))
+            alpha *= (lm->m_d.m_intensity != 0.f && lm->m_d.m_intensity_scale != 0.f) ? lm->m_currentIntensity / (lm->m_d.m_intensity * lm->m_d.m_intensity_scale) : 0.f;
+      const float opacity = std::min(alpha * d.m_intensity_scale / 100.f, 1.f);
+      if (opacity <= 0.f)
+         continue;
+      Texture* const img = g_pplayer->m_ptable->GetImage(d.m_szImageA);
+      if (!img)
+         continue;
+      Vertex3D_NoTex2 q[4];
+      if (!fl->GetPlay2DQuad(q))
+         continue;
+      for (auto& v : q)
+      {
+         Vertex3Ds p(v.x, v.y, v.z);
+         mvp.GetModelViewProj(0).MultiplyVector(p);
+         v.x = p.x;
+         v.y = p.y;
+         v.z = 0.f;
+      }
+      // Outline order p0 p1 p2 p3 -> triangle strip p0 p1 p3 p2
+      const Vertex3D_NoTex2 strip[4] = { q[0], q[1], q[3], q[2] };
+      const vec4 color((float)(d.m_color & 0xFF) / 255.f, (float)((d.m_color >> 8) & 0xFF) / 255.f, (float)((d.m_color >> 16) & 0xFF) / 255.f, opacity);
+      sh->SetVector(ShaderUniform::vColor_Intensity, &color);
+      sh->SetTexture(ShaderUniform::tex_sprite, rd->m_texMan.LoadTexture(img, true), SamplerFilter::SF_BILINEAR, SamplerAddressMode::SA_CLAMP, SamplerAddressMode::SA_CLAMP);
+      rd->SetRenderState(RenderState::SRCBLEND, RenderState::SRC_ALPHA);
+      rd->SetRenderState(RenderState::DESTBLEND, d.m_addBlend != FlasherData::AB_NONE ? RenderState::ONE : RenderState::INVSRC_ALPHA);
+      rd->DrawTexturedQuad(sh, strip);
+   }
+   rd->SetRenderState(RenderState::SRCBLEND, RenderState::SRC_ALPHA);
+   rd->SetRenderState(RenderState::DESTBLEND, RenderState::INVSRC_ALPHA);
+}
+
 void Render(RenderView* view, bool runGameLogic)
 {
    Renderer* const r = g_pplayer->m_renderer.get();
@@ -272,6 +329,8 @@ void Render(RenderView* view, bool runGameLogic)
    for (Ball* ball : g_pplayer->m_vball)
       if (ball->m_d.m_visible && ball->GetPosition().z >= s_soglia)
          DrawBall(rd, mvp, ball);
+
+   DrawFlashers(rd, mvp);
 
    rd->SetRenderState(RenderState::ALPHABLENDENABLE, RenderState::RS_FALSE);
 

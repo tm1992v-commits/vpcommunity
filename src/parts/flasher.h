@@ -183,6 +183,8 @@ public:
 
 public:
    void InitShape(const float x, const float y);
+   // Export2D (Play2D): current world vertices (with texture coordinates) of a 4 points flasher, in outline order; false if not drawable
+   bool GetPlay2DQuad(Vertex3D_NoTex2 (&out)[4]) const;
 
 private:
    void UploadRenderFrame(const PinballPlugin::ResURIResolver::DisplayState& display);

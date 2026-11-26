@@ -956,6 +956,24 @@ void Flasher::RenderSetup(Renderer *renderer)
    m_meshBuffer = std::make_shared<MeshBuffer>(GetName(), dynamicVertexBuffer, dynamicIndexBuffer, true);
 }
 
+bool Flasher::GetPlay2DQuad(Vertex3D_NoTex2 (&out)[4]) const
+{
+   if (m_numVertices != 4 || m_vertices.size() != 4)
+      return false;
+   const Vertex2D &center = m_curve.GetCenter();
+   const Matrix3D tempMatrix = Matrix3D::MatrixTranslate(-center.x, -center.y, 0.f)
+                          * (((Matrix3D::MatrixRotateZ(ANGTORAD(m_d.m_rotZ))
+                             * Matrix3D::MatrixRotateY(ANGTORAD(m_d.m_rotY)))
+                             * Matrix3D::MatrixRotateX(ANGTORAD(m_d.m_rotX)))
+                             * Matrix3D::MatrixTranslate(center.x, center.y, m_d.m_height));
+   for (int i = 0; i < 4; i++)
+   {
+      out[i] = m_vertices[i];
+      tempMatrix.MultiplyVector(out[i]);
+   }
+   return true;
+}
+
 void Flasher::RenderRelease()
 {
    assert(m_renderer != nullptr);
