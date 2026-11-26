@@ -2209,6 +2209,9 @@ void RenderView::Render()
    if (m_renderOverlay3D)
       g_pplayer->m_liveUI->PrepareScene();
 
+   if (!m_editorView)
+      Play2D::TestGrid();
+
    // Export2D runtime: lightweight 2D frame composed from the images baked on the PC (physics and script unchanged)
    if (!IsMirror() && !m_editorView && m_viewModeOverride == BG_INVALID && IsFullOutputArea() && r->m_table->GetSettings().GetPlayer_Play2DMode() == 2
       && Play2D::IsReady(r->m_table))

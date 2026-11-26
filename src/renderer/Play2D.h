@@ -20,6 +20,7 @@ namespace Play2D
 
    // Records the whole frame of the view (game logic included). The caller adds the LiveUI.
    void Render(RenderView* view, bool runGameLogic);
+   void TestGrid(); // test only: balls held still on a grid (PLAY2D_PROVA_GRIGLIA), in 2D and in 3D
 
    // Releases the loaded images (end of play)
    void Release();

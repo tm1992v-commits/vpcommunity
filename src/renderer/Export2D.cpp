@@ -879,6 +879,17 @@ static bool SavePng(const std::filesystem::path& p, int w, int h, const uint8_t*
    return tex->Save(p);
 }
 
+// Baked ball image complete (round and as big as the largest one): the others were partly covered when baked
+static bool BallFrameWhole(const nlohmann::json& list, int w, int h)
+{
+   int maxSide = 0;
+   for (const auto& e : list["sprite"])
+      if (e.value("tipo", ""s) == "palla")
+         maxSide = std::max(maxSide, std::max(e.value("w", 0), e.value("h", 0)));
+   const float aspect = (float)w / (float)std::max(h, 1);
+   return 0.9f < aspect && aspect < 1.1f && (float)std::min(w, h) >= 0.85f * (float)maxSide;
+}
+
 static bool BakeFinal()
 {
    constexpr float soglia = 60.f; // height above which the old 'sopra' layer covers the ball (kept for old runtimes)
@@ -1095,8 +1106,8 @@ static bool BakeFinal()
          const int x0 = e.value("x", 0);
          const int y0 = bottom ? H - (e.value("y", 0) + h) : e.value("y", 0);
          const string kind = e.value("tipo", ""s);
-         if (kind == "palla" && !(0.8f < (float)w / (float)h && (float)w / (float)h < 1.25f))
-            continue; // baked ball covered by something
+         if (kind == "palla" && !BallFrameWhole(list, w, h))
+            continue; // baked ball partly covered by something: stretched to a whole ball it would show half a ball
          Img img { e, y0, w, h, std::vector<uint8_t>((size_t)w * h * 4, 0) };
          uint8_t maxAdd = 0;
          for (int y = 0; y < h; y++)

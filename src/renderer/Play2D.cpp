@@ -216,8 +216,9 @@ static void DrawBall(RenderDevice* rd, const ModelViewProj& mvp, Ball* ball)
    const RenderTarget* const out = g_pplayer->m_renderer->GetPrimaryView()->GetOutput();
    const float ry = rx * (float)out->GetWidth() / (float)out->GetHeight();
    // Baked VPX ball (metal and reflections) closest to the current position, stretched to the current projected size
+   static const bool plain = std::getenv("PLAY2D_PALLA_SEMPLICE") != nullptr; // test: our plain steel ball only
    for (const SpritePart& sp : s_parts)
-      if (sp.kind == "palla")
+      if (sp.kind == "palla" && !plain)
       {
          const Frame* best = &sp.frames[0];
          for (const Frame& f : sp.frames)
@@ -240,7 +241,7 @@ static void DrawBallCover(RenderDevice* rd, const ModelViewProj& mvp, Ball* ball
    Vertex3Ds c(p.x, p.y, p.z), e(p.x + r, p.y, p.z);
    mvp.GetModelViewProj(0).MultiplyVector(c);
    mvp.GetModelViewProj(0).MultiplyVector(e);
-   const float rx = fabsf(e.x - c.x) * 1.15f; // a little margin
+   const float rx = fabsf(e.x - c.x) * 1.35f; // margin: perspective silhouette, soft edge and grown cover
    const RenderTarget* const out = g_pplayer->m_renderer->GetPrimaryView()->GetOutput();
    const float ry = rx * (float)out->GetWidth() / (float)out->GetHeight();
    const int x0 = std::max(0, (int)floorf((c.x - rx + 1.f) * 0.5f * (float)W)), x1 = std::min(W, (int)ceilf((c.x + rx + 1.f) * 0.5f * (float)W));
@@ -262,6 +263,7 @@ static void DrawBallCover(RenderDevice* rd, const ModelViewProj& mvp, Ball* ball
    const uint8_t* const fondo = static_cast<const uint8_t*>(s_fondoCpu->data());
    const float* const m = s_invVP; // row vector convention: [x y z 1] * m
    bool any = false;
+   static uint8_t hit[PATCH * PATCH];
    for (int y = 0; y < h; y++)
    {
       const float Y = 1.f - ((float)(y0 + y) + 0.5f) / (float)H * 2.f;
@@ -273,8 +275,8 @@ static void DrawBallCover(RenderDevice* rd, const ModelViewProj& mvp, Ball* ball
             q[k] = X * m[k] + Y * m[4 + k] + s_zNear * m[8 + k] + m[12 + k];
          float d[3] = { q[0] / q[3] - s_cam[0], q[1] / q[3] - s_cam[1], q[2] / q[3] - s_cam[2] };
          const float len = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
-         uint8_t* const o = &cv.pixels[((size_t)y * PATCH + x) * 4];
-         o[3] = 0;
+         uint8_t& c = hit[y * PATCH + x];
+         c = 0;
          if (len <= 0.f)
             continue;
          const float b = (oc[0] * d[0] + oc[1] * d[1] + oc[2] * d[2]) / len;
@@ -284,14 +286,31 @@ static void DrawBallCover(RenderDevice* rd, const ModelViewProj& mvp, Ball* ball
          const size_t i = (size_t)(y0 + y) * W + (x0 + x);
          if (s_dist[i] < b - sqrtf(disc) - 0.5f) // the table is in front of the ball surface
          {
-            memcpy(o, fondo + i * 4, 3);
-            o[3] = 255;
+            c = 1;
             any = true;
          }
       }
    }
    if (!any)
       return;
+   // Covered pixels grown by 2 pixels: the soft edge of the ball image and the filtering when the image is scaled to the
+   // screen would show a thin dotted ring around a hidden ball (the cover is the table itself: covering a bit more is harmless)
+   constexpr int GROW = 2;
+   for (int y = 0; y < h; y++)
+      for (int x = 0; x < w; x++)
+      {
+         bool cov = false;
+         for (int dy = -GROW; dy <= GROW && !cov; dy++)
+            for (int dx = -GROW; dx <= GROW && !cov; dx++)
+            {
+               const int yy = y + dy, xx = x + dx;
+               cov = yy >= 0 && yy < h && xx >= 0 && xx < w && hit[yy * PATCH + xx];
+            }
+         // Transparent pixels keep the table color too: no dark fringe when the patch is filtered
+         uint8_t* const o = &cv.pixels[((size_t)y * PATCH + x) * 4];
+         memcpy(o, fondo + ((size_t)(y0 + y) * W + (x0 + x)) * 4, 3);
+         o[3] = cov ? 255 : 0;
+      }
    BaseTexture::Update(cv.tex, PATCH, PATCH, BaseTexture::SRGBA, cv.pixels.data());
    rd->m_texMan.SetDirty(cv.tex.get());
    Layer l;
@@ -516,21 +535,34 @@ static void DrawFlashers(RenderDevice* rd, const ModelViewProj& mvp)
    rd->SetRenderState(RenderState::DESTBLEND, RenderState::INVSRC_ALPHA);
 }
 
-void Render(RenderView* view, bool runGameLogic)
+// Test only (PLAY2D_PROVA_GRIGLIA, also in 3D to compare): balls held still on a grid of the playfield, to look at how
+// they are covered. PLAY2D_PROVA_GRIGLIA=alto: dense grid on the upper part of the table
+void TestGrid()
 {
-   Renderer* const r = g_pplayer->m_renderer.get();
-   RenderDevice* const rd = r->m_renderDevice;
-   RenderTarget* const out = view->GetOutput();
-
-   // Test only (PLAY2D_PROVA_GRIGLIA): balls held still on a grid of the playfield, to look at how they are covered
    static vector<std::pair<Ball*, Vertex3Ds>> s_test;
    static bool s_testDone = false;
-   if (!s_testDone && std::getenv("PLAY2D_PROVA_GRIGLIA"))
+   const char* const mode = std::getenv("PLAY2D_PROVA_GRIGLIA");
+   if (!mode || !g_pplayer)
+      return;
+   if (!s_testDone)
    {
       s_testDone = true;
       const PinTable* const t = g_pplayer->m_ptable;
-      for (float fy : { 0.08f, 0.16f, 0.24f, 0.32f, 0.42f, 0.55f, 0.7f })
-         for (float fx : { 0.12f, 0.27f, 0.42f, 0.57f, 0.72f, 0.87f })
+      vector<float> ys, xs;
+      if (string(mode) == "alto")
+      {
+         for (float f = 0.04f; f < 0.40f; f += 0.045f)
+            ys.push_back(f);
+         for (float f = 0.07f; f < 0.95f; f += 0.1f)
+            xs.push_back(f);
+      }
+      else
+      {
+         ys = { 0.08f, 0.16f, 0.24f, 0.32f, 0.42f, 0.55f, 0.7f };
+         xs = { 0.12f, 0.27f, 0.42f, 0.57f, 0.72f, 0.87f };
+      }
+      for (float fy : ys)
+         for (float fx : xs)
          {
             const Vertex3Ds pos(t->m_left + (t->m_right - t->m_left) * fx, t->m_top + (t->m_bottom - t->m_top) * fy, 25.f);
             s_test.push_back({ g_pplayer->CreateBall(pos.x, pos.y, pos.z, 0.f, 0.f, 0.f, 25.f, 1.f), pos });
@@ -541,6 +573,13 @@ void Render(RenderView* view, bool runGameLogic)
       b->SetPosition(pos);
       b->SetVelocity(vec3(0.f, 0.f, 0.f));
    }
+}
+
+void Render(RenderView* view, bool runGameLogic)
+{
+   Renderer* const r = g_pplayer->m_renderer.get();
+   RenderDevice* const rd = r->m_renderDevice;
+   RenderTarget* const out = view->GetOutput();
 
    s_order = 1000000.f;
    rd->SetRenderTarget("Play2D"s, out, false, true);
