@@ -22,6 +22,9 @@
 #include <map>
 #include <mutex>
 #include <sstream>
+#include <ctime>
+#include <set>
+#include <nlohmann/json.hpp>
 
 #if defined(ENABLE_BGFX)
 #include <bgfx/bgfx.h>
@@ -32,6 +35,12 @@ namespace Export2D
 
 static std::filesystem::path s_folder;
 static int s_enabled = -1; // -1 unknown, 0 off, 1 on
+// Step of the baking (VPX_EXPORT2D_PASSO): fondo, palette, luci, pezzi, palla, tutti (the five in a row) or esporta (only
+// checks the asset register against the table and says which steps must be redone)
+static string s_passo = "tutti"s;
+static const char* const PASSI[] = { "fondo", "palette", "luci", "pezzi", "palla" };
+static bool Passo(const string& p) { return s_passo == p || (s_passo == "tutti" && p != "esporta"); }
+static string PassoDi(const string& kind) { return kind == "flipper" ? "palette"s : kind == "luce" ? "luci"s : kind == "riposo" ? "pezzi"s : "palla"s; }
 
 #if defined(ENABLE_BGFX)
 static std::mutex s_mutex;
@@ -56,6 +65,8 @@ bool IsEnabled()
       if (s_enabled)
       {
          s_folder = std::filesystem::path(v);
+         if (const char* const ps = std::getenv("VPX_EXPORT2D_PASSO"); ps && *ps)
+            s_passo = ps;
          // The baking must not pause when the window loses the focus: VPX would stop the script timers that move decorations
          Player::s_ignoreWndFocus = true;
       }
@@ -266,6 +277,7 @@ struct SpriteGroup
    // Linked primitives driven by the baking itself (not by the script): their transform at the 'down' and 'up' probes
    std::vector<size_t> linkIdx;
    std::vector<std::vector<float>> linkDown, linkUp;
+   bool resolved = false;
 };
 static std::vector<SpriteGroup> s_groups;
 static std::vector<Primitive*> s_primitives;
@@ -293,8 +305,9 @@ static std::vector<uint8_t> s_sColorData, s_sDepthData;
 static uint32_t s_sReadyFrame = UINT32_MAX;
 static int s_sWidth = 0, s_sHeight = 0;
 static std::vector<float> s_prepassDepth;
-static string s_spritesJson;
-static int s_spritesWritten = 0;
+static std::map<string, string> s_spritesJson; // step -> sprite list being written (sprite_<step>.json)
+static std::map<string, int> s_spritesWritten;
+static string s_fondoId, s_visualeId;          // fingerprints of the current static prepass (depth) and view
 static int s_stepsFlipper = 24;
 
 static float DepthValue(const uint8_t* data, bgfx::TextureFormat::Enum fmt, size_t i)
@@ -306,11 +319,14 @@ static float DepthValue(const uint8_t* data, bgfx::TextureFormat::Enum fmt, size
    return 1.f;
 }
 
+static void UpdateRegister();
+
 static void StartSpritePhase()
 {
    const char* const v = std::getenv("VPX_EXPORT2D_SPRITE");
    if (v && *v == '0')
    {
+      UpdateRegister();
       if (g_pplayer)
          g_pplayer->SetCloseState(Player::CS_CLOSE_APP);
       return;
@@ -377,8 +393,8 @@ static void BuildJobs()
    std::vector<std::pair<IEditable*, int>> flippers;
    for (IEditable* part : g_pplayer->m_ptable->GetParts())
    {
-      if (part->GetItemType() != eItemFlipper)
-         continue;
+      if (part->GetItemType() != eItemFlipper || !(Passo("palette") || Passo("pezzi")))
+         continue; // flipper probes are needed by 'pezzi' too: decorations moved with the flippers stay out of the rest layer
       HitFlipper* const hf = static_cast<Flipper*>(part)->GetHitFlipper();
       if (!hf)
          continue;
@@ -393,18 +409,18 @@ static void BuildJobs()
          s_jobs.push_back({ part, part->GetName(), "flipper"s, -1, a0, g });
          s_jobs.push_back({ part, part->GetName(), "flipper"s, -1, a1, g });
       }
-      for (int k = 0; k < s_stepsFlipper; k++)
+      for (int k = 0; Passo("palette") && k < s_stepsFlipper; k++)
          s_jobs.push_back({ part, part->GetName(), "flipper"s, k, a0 + (a1 - a0) * (float)k / (float)(s_stepsFlipper - 1), g });
    }
    // All the other moving parts (bumpers, targets, toys, kickers...) at rest, in one layer (lights off)
-   if (!g_pplayer->m_ptable->GetParts().empty())
+   if (Passo("pezzi") && !g_pplayer->m_ptable->GetParts().empty())
    {
       const int g = (int)s_groups.size();
       s_groups.push_back({ g_pplayer->m_ptable->GetParts()[0], {}, {} });
       s_jobs.push_back({ g_pplayer->m_ptable->GetParts()[0], "riposo"s, "riposo"s, 0, 0.f, g });
    }
    // Lights: each one alone at full intensity (all the others off), as an additive image over the static table
-   if (const char* const v = std::getenv("VPX_EXPORT2D_LUCI"); !(v && *v == '0'))
+   if (const char* const v = std::getenv("VPX_EXPORT2D_LUCI"); Passo("luci") && !(v && *v == '0'))
       for (IEditable* part : g_pplayer->m_ptable->GetParts())
          if (part->GetItemType() == eItemLight)
          {
@@ -418,6 +434,7 @@ static void BuildJobs()
          }
    // Ball: the real VPX ball (metal, reflections) at a grid of playfield positions
    s_ballPos.clear();
+   if (Passo("palla"))
    {
       const PinTable* const t = g_pplayer->m_ptable;
       const float fx[3] = { 0.3f, 0.5f, 0.7f }, fy[6] = { 0.15f, 0.3f, 0.45f, 0.6f, 0.75f, 0.88f };
@@ -431,9 +448,19 @@ static void BuildJobs()
          }
    }
    s_jobIdx = 0;
-   s_spritesJson = "{\n  \"formato_versione\": 1,\n  \"larghezza\": " + std::to_string(s_width) + ",\n  \"altezza\": " + std::to_string(s_height) + ",\n  \"sprite\": [\n";
+   // Each step has its own sprite folder and list: redoing one step replaces only its files
    std::error_code ec;
-   std::filesystem::create_directories(s_folder / "sprite", ec);
+   std::filesystem::remove(s_folder / "sprite.json", ec); // single list of the first version
+   s_spritesJson.clear();
+   s_spritesWritten.clear();
+   for (const char* const passo : PASSI)
+      if (string(passo) != "fondo" && Passo(passo))
+      {
+         std::filesystem::remove_all(s_folder / "sprite" / passo, ec);
+         std::filesystem::create_directories(s_folder / "sprite" / passo, ec);
+         s_spritesJson[passo] = "{\n  \"formato_versione\": 1,\n  \"larghezza\": " + std::to_string(s_width) + ",\n  \"altezza\": " + std::to_string(s_height) + ",\n  \"sprite\": [\n";
+         s_spritesWritten[passo] = 0;
+      }
    PLOGI << "Export2D: " << s_jobs.size() << " sprite jobs, " << s_primitives.size() << " primitives watched";
 }
 
@@ -484,6 +511,9 @@ static void ApplyJobState(const SpriteJob& job)
 
 static void ResolveGroup(SpriteGroup& grp)
 {
+   if (grp.resolved)
+      return;
+   grp.resolved = true;
    grp.drawn.clear();
    if (static_cast<Flipper*>(grp.part)->m_d.m_visible)
       grp.drawn.push_back(grp.part);
@@ -526,11 +556,166 @@ static void ResolveGroup(SpriteGroup& grp)
       }
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// Asset register (registro.json): for each step, when it was made, with which view / static table / script, and the
+// fingerprint of each object its images come from. The final export checks it and never writes an incomplete table.
+
+static nlohmann::json ReadRegister()
+{
+   try
+   {
+      std::ifstream f(s_folder / "registro.json");
+      if (f)
+         return nlohmann::json::parse(f);
+   }
+   catch (const std::exception& e)
+   {
+      PLOGE << "Export2D: registro.json not readable: " << e.what();
+   }
+   return nlohmann::json::object();
+}
+
+static void UpdateRegister()
+{
+   nlohmann::json reg = ReadRegister();
+   reg["formato_versione"] = 1;
+   if (const PinTable* const t = DesignTable())
+      reg["tavolo"] = PathToUTF8(std::filesystem::path(t->m_filename).filename());
+   char date[32];
+   const time_t now = time(nullptr);
+   strftime(date, sizeof(date), "%Y-%m-%d %H:%M:%S", localtime(&now));
+   auto section = [&](const string& passo) -> nlohmann::json&
+   {
+      nlohmann::json& sec = reg["passi"][passo];
+      sec = nlohmann::json::object();
+      sec["data"] = date;
+      sec["impronta_visuale"] = s_visualeId;
+      sec["impronta_fondo"] = s_fondoId;
+      sec["impronta_script"] = ScriptFingerprint();
+      sec["oggetti"] = nlohmann::json::object();
+      sec["file"] = passo == "fondo" ? "fondo.json"s : "sprite_" + passo + ".json";
+      return sec;
+   };
+   auto add = [](nlohmann::json& sec, const string& name) { sec["oggetti"][name] = PartFingerprint(name); };
+   if (Passo("fondo"))
+   {
+      nlohmann::json& sec = section("fondo");
+      for (IEditable* part : g_pplayer->m_ptable->GetParts())
+         add(sec, part->GetName());
+   }
+   if (s_sphase == SPhase::Done)
+      for (const auto& [passo, json] : s_spritesJson)
+      {
+         nlohmann::json& sec = section(passo);
+         for (const SpriteJob& job : s_jobs)
+            if (PassoDi(job.kind) == passo && job.step >= 0)
+            {
+               if (job.kind == "flipper" || job.kind == "luce")
+                  add(sec, job.name);
+               if (job.kind == "flipper" || job.kind == "riposo") // decorations moved with a flipper / parts of the rest layer
+                  for (const IEditable* part : s_groups[job.group].drawn)
+                     add(sec, part->GetName());
+            }
+      }
+   std::ofstream f(s_folder / "registro.json", std::ios::trunc);
+   f << reg.dump(2) << "\n";
+   PLOGI << "Export2D: asset register updated (step " << s_passo << ")";
+}
+
+// Step 'esporta': compares the register with the table as it is now. Writes controllo.json (ok, steps to redo, reasons)
+static bool CheckRegister()
+{
+   const nlohmann::json reg = ReadRegister();
+   std::set<string> redo;
+   nlohmann::json reasons = nlohmann::json::array();
+   auto why = [&](const string& passo, const string& msg)
+   {
+      redo.insert(passo);
+      reasons.push_back(passo + ": " + msg);
+   };
+   const string script = ScriptFingerprint();
+   const bool hasSteps = reg.contains("passi") && reg["passi"].is_object();
+   for (const char* const pc : PASSI)
+   {
+      const string passo = pc;
+      if (!hasSteps || !reg["passi"].contains(passo))
+      {
+         why(passo, "mai fatto");
+         continue;
+      }
+      const nlohmann::json& sec = reg["passi"][passo];
+      if (sec.value("impronta_visuale", ""s) != s_visualeId)
+         why(passo, "visuale cambiata");
+      if (sec.value("impronta_fondo", ""s) != s_fondoId)
+         why(passo, passo == "fondo" ? "tavolo fisso cambiato"s : "fatto con un fondo diverso da quello di adesso"s);
+      if ((passo == "palette" || passo == "luci") && sec.value("impronta_script", ""s) != script)
+         why(passo, "script cambiato");
+      if (sec.contains("oggetti"))
+         for (const auto& [name, fp] : sec["oggetti"].items())
+         {
+            const string cur = PartFingerprint(name);
+            if (cur != fp.get<string>())
+               why(passo, (cur.empty() ? "tolto: "s : "cambiato: "s) + name);
+         }
+      // Files
+      const std::filesystem::path list = s_folder / sec.value("file", ""s);
+      if (!std::filesystem::exists(list))
+      {
+         why(passo, "file mancante: " + sec.value("file", ""s));
+         continue;
+      }
+      if (passo == "fondo")
+      {
+         for (const char* const f : { "fondo_colore.bin", "fondo_profondita.bin" })
+            if (!std::filesystem::exists(s_folder / f))
+               why(passo, "file mancante: "s + f);
+         continue;
+      }
+      try
+      {
+         std::ifstream f(list);
+         const nlohmann::json j = nlohmann::json::parse(f);
+         for (const auto& e : j["sprite"])
+            if (const string file = e.value("file", ""s); !file.empty() && !std::filesystem::exists(s_folder / file))
+               why(passo, "file mancante: " + file);
+      }
+      catch (const std::exception&)
+      {
+         why(passo, "elenco non leggibile: " + sec.value("file", ""s));
+      }
+   }
+   // Objects added to the table after the steps
+   if (hasSteps && reg["passi"].contains("fondo") && reg["passi"]["fondo"].contains("oggetti"))
+      for (IEditable* part : g_pplayer->m_ptable->GetParts())
+         if (const string name = part->GetName(); !reg["passi"]["fondo"]["oggetti"].contains(name))
+         {
+            why("fondo", "nuovo: " + name);
+            const ItemTypeEnum t = part->GetItemType();
+            why(t == eItemFlipper ? "palette"s : t == eItemLight ? "luci"s : "pezzi"s, "nuovo: " + name);
+         }
+   nlohmann::json out;
+   out["ok"] = redo.empty();
+   out["da_rifare"] = nlohmann::json::array();
+   for (const char* const pc : PASSI)
+      if (redo.count(pc))
+         out["da_rifare"].push_back(pc);
+   out["motivi"] = reasons;
+   std::ofstream f(s_folder / "controllo.json", std::ios::trunc);
+   f << out.dump(2) << "\n";
+   for (const auto& r : reasons)
+      PLOGI << "Export2D: da rifare, " << r.get<string>();
+   PLOGI << "Export2D: check " << (redo.empty() ? "OK, everything up to date" : "FAILED, steps to redo listed in controllo.json");
+   return redo.empty();
+}
+
 static void FinishSprites()
 {
-   s_spritesJson += "\n  ]\n}\n";
-   std::ofstream f(s_folder / "sprite.json", std::ios::trunc);
-   f << s_spritesJson;
+   for (auto& [passo, json] : s_spritesJson)
+   {
+      std::ofstream f(s_folder / ("sprite_" + passo + ".json"), std::ios::trunc);
+      f << json << "\n  ]\n}\n";
+   }
+   UpdateRegister();
    if (bgfx::isValid(s_sColorTex))
       bgfx::destroy(s_sColorTex);
    if (bgfx::isValid(s_sDepthTex))
@@ -582,6 +767,9 @@ void BeforeRender()
       if (job.kind == "riposo")
       {
          // Every part except balls, flippers with their decorations, lights and flashers (drawn live or baked apart)
+         for (SpriteGroup& other : s_groups)
+            if (other.part->GetItemType() == eItemFlipper)
+               ResolveGroup(other);
          grp.drawn.clear();
          for (IEditable* part : g_pplayer->m_ptable->GetParts())
          {
@@ -737,7 +925,8 @@ static bool SaveSprite(const SpriteJob& job, bool allowEmpty)
       PLOGI << "Export2D: empty light '" << job.name << "' intensity " << l->m_d.m_intensity << " scale " << l->m_d.m_intensity_scale << " current " << l->m_currentIntensity
             << " locked " << l->m_lockedByLS << " bulb " << l->m_d.m_BulbLight << " visible " << l->m_d.m_visible;
    }
-   const string file = "sprite/" + job.name + "_" + std::to_string(job.step) + ".bin";
+   const string passo = PassoDi(job.kind);
+   const string file = "sprite/" + passo + "/" + job.name + "_" + std::to_string(job.step) + ".bin";
    int cw = 0, ch = 0;
    if (x1 >= x0)
    {
@@ -763,14 +952,14 @@ static bool SaveSprite(const SpriteJob& job, bool allowEmpty)
    if (job.kind == "palla")
    {
       const Vertex3Ds& bp = s_ballPos[job.step];
-      e << (s_spritesWritten++ ? ",\n" : "") << "    {\"nome\": \"palla\", \"tipo\": \"palla\", \"passo\": " << job.step << ", \"valore\": " << job.value << ", \"bx\": " << bp.x << ", \"by\": " << bp.y
+      e << (s_spritesWritten[passo]++ ? ",\n" : "") << "    {\"nome\": \"palla\", \"tipo\": \"palla\", \"passo\": " << job.step << ", \"valore\": " << job.value << ", \"bx\": " << bp.x << ", \"by\": " << bp.y
         << ", \"x\": " << x0 << ", \"y\": " << y0 << ", \"w\": " << cw << ", \"h\": " << ch << ", \"file\": \"" << (cw ? file : "") << "\"}";
-      s_spritesJson += e.str();
+      s_spritesJson[passo] += e.str();
       return true;
    }
-   e << (s_spritesWritten++ ? ",\n" : "") << "    {\"nome\": \"" << job.name << "\", \"tipo\": \"" << job.kind << "\", \"passo\": " << job.step << ", \"valore\": " << job.value
+   e << (s_spritesWritten[passo]++ ? ",\n" : "") << "    {\"nome\": \"" << job.name << "\", \"tipo\": \"" << job.kind << "\", \"passo\": " << job.step << ", \"valore\": " << job.value
      << ", \"x\": " << x0 << ", \"y\": " << y0 << ", \"w\": " << cw << ", \"h\": " << ch << ", \"file\": \"" << (cw ? file : "") << "\"}";
-   s_spritesJson += e.str();
+   s_spritesJson[passo] += e.str();
    return true;
 }
 
@@ -856,10 +1045,30 @@ void OnFrameSubmitted(uint32_t frameIdx)
          return;
       s_state = State::Done;
    }
-   WriteFiles();
+   // Fingerprints of this run: the view (camera matrices + size) and the static table (its depth)
+   {
+      uint64_t h = Fnv(&s_width, sizeof(s_width));
+      h = Fnv(&s_height, sizeof(s_height), h);
+      h = Fnv(&s_view.m[0][0], sizeof(float) * 16, h);
+      s_visualeId = HexId(Fnv(&s_proj.m[0][0], sizeof(float) * 16, h));
+      s_fondoId = HexId(Fnv(s_depthData.data(), s_depthData.size()));
+   }
+   PLOGI << "Export2D: step " << s_passo << ", view " << s_visualeId << ", static table " << s_fondoId;
+   if (Passo("fondo"))
+      WriteFiles();
    bgfx::destroy(s_colorTex);
    bgfx::destroy(s_depthTex);
    s_colorTex = s_depthTex = BGFX_INVALID_HANDLE;
+   if (s_passo == "esporta" || s_passo == "fondo")
+   {
+      if (s_passo == "esporta")
+         CheckRegister();
+      else
+         UpdateRegister();
+      if (g_pplayer)
+         g_pplayer->SetCloseState(Player::CS_CLOSE_APP);
+      return;
+   }
    StartSpritePhase();
 #endif
 }
