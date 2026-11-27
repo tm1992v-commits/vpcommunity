@@ -96,7 +96,7 @@ stretch, eye height and inclination, and the colors, with a live sample, and sav
 ## What is in this fork (real status)
 
 Base: VPX **10.9.0**, upstream commit [`5779a6f`](https://github.com/vpinball/vpinball/commit/5779a6f216b9ba3ed7bb87b04d7b17aa36e68544)
-(23 Nov 2026). Our changes: 36 commits, about 5,400 added lines (code and documents).
+(23 Nov 2026). Our changes: all the commits of the `vpcommunity` branch after that one.
 
 | Feature | Where | Status |
 |---|---|---|
