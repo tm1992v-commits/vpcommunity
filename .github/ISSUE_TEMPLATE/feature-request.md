@@ -1,20 +1,13 @@
 ---
-name: Feature Request
-about: Suggest an idea for VPX
+name: Feature request
+about: An idea for VPCommunity
 title: ''
-labels: feature
+labels: enhancement
 assignees: ''
-
 ---
 
-**Is your feature request related to a problem? Please describe.**
-A clear and concise description of what the problem is. Ex. I'm always frustrated when [...]
+**What problem would it solve?**
 
-**Describe the solution you'd like**
-A clear and concise description of what you want to happen.
+**Your idea**
 
-**Describe alternatives you've considered**
-A clear and concise description of any alternative solutions or features you've considered.
-
-**Additional context**
-Add any other context or screenshots about the feature request here.
+**Would you like to help build or test it?** (yes / maybe / no — all answers are fine)

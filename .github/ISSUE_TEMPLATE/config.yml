@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Official Visual Pinball X
+    url: https://github.com/vpinball/vpinball/issues
+    about: Problems that also happen in official VPX belong there.

@@ -1,39 +1,29 @@
 ---
-name: Bug Report
-about: Create a report to help us improve VPX
+name: Bug report
+about: Something does not work in VPCommunity (Export 2D, Play2D, editor additions, build)
 title: ''
 labels: bug
 assignees: ''
-
 ---
 
-**Describe the bug**
-A clear and concise description of what the bug is.
+**What happens**
+A short description of the problem.
 
-**To Reproduce**
-Steps to reproduce the behavior:
-1. Go to '...'
-2. Click on '....'
-3. Scroll down to '....'
-4. See error
+**Steps to reproduce**
+1. ...
+2. ...
 
-If the bug appears when playing a specific table, give a link to a place where the exact version of the table file can be downloaded.
+**Expected result**
 
-**Expected behavior**
-A clear and concise description of what you expected to happen.
+**System**
+- VPCommunity version (release name or commit):
+- OS and version, CPU architecture, GPU:
+- Device (PC, Raspberry Pi model, phone):
 
-**Screenshots**
-If applicable, add screenshots to help explain your problem.
+**Table**
+Name and where the exact version can be downloaded. Only tables you are allowed to share.
 
-**Crash dump**
-If it's about a crash, please attach `crash.dmp` as well.
+**Logs**
+Attach `vpx.log` (work folder of Export 2D) and/or `vpinball.log`.
 
-**Versions & Settings**
- - VPX: [e.g. 1.7.0 Final Revision 367 (e242d7c), 32 bit - see *Help - About*]
- - Windows version
- - GPU and video settings if applicable
- - If this bug report is for VPX 10.8+, please add your settings file (locate 'VPinballX.ini' in '%AppData%\VPinballX', and either zip it or change its extension to '.log', then drag'n drop it here)
- - If this bug report is for VPX 10.8+, please enable log in your settingd and join your log file
-
-**Additional context**
-Add any other context about the problem here.
+> Does it also happen in official VPX? Then please report it to the Visual Pinball project too.
