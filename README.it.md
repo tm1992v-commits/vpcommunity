@@ -47,8 +47,8 @@ esempio che c'è dentro VPX**.
    inquadratura «tavolo intero» per i cabinet.
 
 ## Come averlo
-**Di questo fork c'è solo il codice sorgente, nessuna versione pronta da scaricare.** Si compila seguendo
-[BUILD.md](BUILD.md). Chi vuole solo VPX ufficiale, senza le nostre modifiche, usa le versioni del progetto ufficiale.
+**Di questo fork c'è solo il codice sorgente, nessuna versione pronta da scaricare.** Non hai mai compilato un programma? Segui la
+**[guida passo passo](BUILD_STEP_BY_STEP.it.md)** (comandi da copiare e incollare). Versione tecnica: [BUILD.md](BUILD.md). Chi vuole solo VPX ufficiale, senza le nostre modifiche, usa le versioni del progetto ufficiale.
 
 ## Cosa c'è (stato reale)
 - **Export 2D** e **Play2D**: funzionano sui nostri tavoli di prova su un PC Linux (Linux Mint 22.3, x86_64);

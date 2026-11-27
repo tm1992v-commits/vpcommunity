@@ -2,6 +2,7 @@
 
 VPCommunity uses the **unchanged VPX build system** (CMake + `platforms/<platform>/external.sh`). Upstream
 instructions for every platform: [make/README.md](make/README.md). This page describes the build we actually ran.
+New to compiling? Read the [step-by-step guide](BUILD_STEP_BY_STEP.md) ([italiano](BUILD_STEP_BY_STEP.it.md)).
 
 ## Linux x86_64 (verified)
 

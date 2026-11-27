@@ -116,8 +116,9 @@ PC** (Linux Mint 22.3, x86_64) and on **one Android phone**.
 
 ## How to get it
 
-**There is no ready-to-run download of this fork: only the source code.** Build it with [BUILD.md](BUILD.md) (it
-takes a while: VPX downloads and builds its external libraries the first time). The branch with our changes is
+**There is no ready-to-run download of this fork: only the source code.** Never compiled a program? Follow the
+**[step-by-step guide](BUILD_STEP_BY_STEP.md)** (copy and paste commands, no programming needed). Short technical
+version: [BUILD.md](BUILD.md). The first build takes a while: VPX downloads and builds its external libraries. The branch with our changes is
 `vpcommunity`; `master` is the unchanged upstream.
 
 If you only want official VPX (without our changes), use the builds of the official project.
