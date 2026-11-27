@@ -1788,7 +1788,7 @@ static void Measure()
    const float moveY = (-1.f - zoom * y0) * 0.5f;  // playfield bottom on the bottom edge
    PLOGI << "Export2D: fit bounds x " << x0 << " " << x1 << " y " << y0 << " " << y1 << " band " << band << " viewer " << playerPos.z;
    nlohmann::json j = { { "fascia", band }, { "zoom", zoom }, { "sposta_x", moveX }, { "sposta_y", moveY }, { "altezza_occhio", playerPos.z },
-      { "riempie", fillHeight ? "altezza" : "larghezza" } };
+      { "riempie", fillHeight ? "altezza" : "larghezza" }, { "limiti", { x0, x1, y0, y1 } } }; // limiti: the table in the area (clip space, before zoom and move)
    std::error_code ec;
    std::filesystem::create_directories(s_folder, ec);
    std::ofstream f(s_folder / "misura.json", std::ios::trunc);

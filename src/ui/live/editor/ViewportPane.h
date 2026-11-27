@@ -180,6 +180,7 @@ public:
    float m_camDistance = 1000.f;
    const ViewMode m_viewType; // The pane's area type: 3D Viewport (EditorCam), Desktop Backdrop or Render Preview — fixed at creation
    bool m_cameraValid = false;
+   unsigned int m_framedTableOpen = 0; // EditorUI::m_tableOpenCount this pane last framed the playfield for
 
    // Selection gizmo state: the armed edit operation (0 = select), its coordinate mode, and the
    // in-progress drag bookkeeping (a drag records a single undo step on the selection it started on)

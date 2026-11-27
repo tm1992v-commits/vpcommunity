@@ -40,7 +40,7 @@ static string s_pending; // step waiting for the table save to end
 
 static string StepLabel(const string& step)
 {
-   return step == "misura" ? "fitting the table"s : step == "anteprima" ? "preview"s : step == "fondo" ? "static table"s : step == "palette" ? "flippers"s : step == "luci" ? "lights"s : step == "pezzi" ? "moving parts"s : step == "palla" ? "ball"s : step == "tutti" ? "all steps"s : "check & export"s;
+   return step == "misura" ? "fitting the table"s : step == "anteprima" ? "preview"s : step == "campione" ? "color sample"s : step == "fondo" ? "static table"s : step == "palette" ? "flippers"s : step == "luci" ? "lights"s : step == "pezzi" ? "moving parts"s : step == "palla" ? "ball"s : step == "tutti" ? "all steps"s : "check & export"s;
 }
 
 static string Quote(const std::filesystem::path& p)
@@ -303,7 +303,7 @@ static bool s_saveAfterFit = false; // first opening or reset: the fitted standa
 // Values used by a step: the ones on screen for the panel steps (preview, fit), the saved ones for the bake steps
 static ScreenSetup SetupForStep(const std::filesystem::path& tablePath, const string& step)
 {
-   if ((step == "anteprima" || step == "misura") && tablePath == s_screenTable)
+   if ((step == "anteprima" || step == "misura" || step == "campione") && tablePath == s_screenTable)
       return s_ss;
    return LoadScreen(tablePath);
 }
@@ -352,22 +352,60 @@ static bool AreaControls(const char* id, Area& a, const char* showLabel, float b
    return changed;
 }
 
-// Drawing of the screen: band, backglass, score display and the area the table is fitted in (with zoom and move)
-static void DrawLayout(const ScreenSetup& ss)
+// Table on screen, measured by the fit (misura.json 'limiti'): playfield and raised parts in clip space of the table
+// area, before the zoom / move / stretch of the panel. Missing (older fit): the table is drawn as the whole area.
+struct TableBounds
 {
-   const float boxH = 240.f * ImGui::GetIO().FontGlobalScale;
-   const float boxW = boxH * (float)ss.width / (float)ss.height;
+   bool valid = false;
+   float x0 = -1.f, x1 = 1.f, y0 = -1.f, y1 = 1.f;
+};
+static TableBounds s_bounds;
+
+static void LoadBounds(const std::filesystem::path& tablePath)
+{
+   s_bounds = TableBounds();
+   try
+   {
+      std::ifstream f(WorkFolder(tablePath) / "misura.json");
+      if (!f)
+         return;
+      const nlohmann::json j = nlohmann::json::parse(f);
+      if (!j.contains("limiti") || j["limiti"].size() != 4)
+         return;
+      const auto& l = j["limiti"];
+      s_bounds = { true, l[0].get<float>(), l[1].get<float>(), l[2].get<float>(), l[3].get<float>() };
+   }
+   catch (const std::exception&) { s_bounds = TableBounds(); }
+}
+
+// Drawing of the screen: band, backglass, score display and the table, placed exactly as RenderView does it
+// (zoom, move, then width stretch around the center and height stretch from the bottom edge of the table area)
+static void DrawLayout(const ScreenSetup& ss, float maxW, float maxH)
+{
+   float boxH = maxH, boxW = boxH * (float)ss.width / (float)ss.height;
+   if (boxW > maxW)
+   {
+      boxW = maxW;
+      boxH = boxW * (float)ss.height / (float)ss.width;
+   }
    const ImVec2 p0 = ImGui::GetCursorScreenPos();
    const float x0 = p0.x + std::max(0.f, (ImGui::GetContentRegionAvail().x - boxW) * 0.5f), y0 = p0.y;
    ImDrawList* const dl = ImGui::GetWindowDrawList();
    const float bandH = boxH * ss.band;
    dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x0 + boxW, y0 + boxH), IM_COL32(20, 20, 24, 255));
-   // Table area: under the band, zoomed and moved like the game does it
-   dl->PushClipRect(ImVec2(x0, y0 + bandH), ImVec2(x0 + boxW, y0 + boxH), true);
+   // Table area: under the band
    const float aw = boxW, ah = boxH - bandH;
-   const float cx = x0 + aw * 0.5f + ss.moveX * aw, cy = y0 + bandH + ah * 0.5f - ss.moveY * ah;
-   const ImVec2 t0(cx - aw * 0.5f * ss.zoom, cy - ah * 0.5f * ss.zoom), t1(cx + aw * 0.5f * ss.zoom, cy + ah * 0.5f * ss.zoom);
+   auto toBox = [&](float px, float py)
+   {
+      float fx = px * ss.zoom + 2.f * ss.moveX, fy = py * ss.zoom + 2.f * ss.moveY;
+      fx *= ss.stretchX;
+      fy = (fy + 1.f) * ss.stretchY - 1.f;
+      return ImVec2(x0 + (fx + 1.f) * 0.5f * aw, y0 + bandH + (1.f - fy) * 0.5f * ah);
+   };
+   dl->PushClipRect(ImVec2(x0, y0 + bandH), ImVec2(x0 + boxW, y0 + boxH), true);
+   const ImVec2 t0 = toBox(s_bounds.x0, s_bounds.y1), t1 = toBox(s_bounds.x1, s_bounds.y0);
    dl->AddRectFilled(t0, t1, IM_COL32(40, 120, 60, 200));
+   dl->AddRect(t0, t1, IM_COL32(120, 220, 140, 255));
    dl->AddText(ImVec2(t0.x + 4.f, std::max(t0.y, y0 + bandH) + 4.f), IM_COL32(230, 255, 230, 255), "Table");
    dl->PopClipRect();
    if (ss.band > 0.f)
@@ -384,11 +422,16 @@ static void DrawLayout(const ScreenSetup& ss)
    area(ss.score, IM_COL32(200, 160, 40, 220), "Score");
    dl->AddRect(ImVec2(x0, y0), ImVec2(x0 + boxW, y0 + boxH), IM_COL32(200, 200, 200, 255));
    ImGui::Dummy(ImVec2(boxW, boxH));
+   if (!s_bounds.valid)
+      ImGui::TextDisabled("Press \"Fit\" once to draw the table's real shape.");
 }
 
-// Color sample: the baked static table (Export 2D > Bake static table) with brightness, contrast and saturation, as the
-// export makes them. Shown at once when a slider moves (small image, made again on each change)
-static void ColorSample(const std::filesystem::path& tablePath, const ScreenSetup& ss)
+// Folder of the color sample: a quick bake of the static table only, kept apart from the real bake ('campione')
+static std::filesystem::path SampleFolder(const std::filesystem::path& tablePath) { return WorkFolder(tablePath) / "campione"; }
+
+// Color sample: the static table (the real bake, or the quick sample bake when newer) with brightness, contrast and
+// saturation, as the export makes them. Made again at once when a slider moves (small image)
+static void ColorSample(const std::filesystem::path& tablePath, const ScreenSetup& ss, float maxW, float maxH)
 {
    static std::filesystem::path loadedFrom;
    static std::filesystem::file_time_type loadedTime;
@@ -396,21 +439,26 @@ static void ColorSample(const std::filesystem::path& tablePath, const ScreenSetu
    static int w = 0, h = 0;
    static std::shared_ptr<Sampler> sampler;
    static float lastB = -1.f, lastC = -1.f, lastS = -1.f;
-   const std::filesystem::path work = WorkFolder(tablePath);
-   std::error_code ec;
-   const auto t = std::filesystem::last_write_time(work / "fondo_colore.bin", ec);
-   if (ec)
+   std::error_code e1, e2;
+   const std::filesystem::path work = WorkFolder(tablePath), sample = SampleFolder(tablePath);
+   // fondo.json is written last by the bake step (after the colors): a complete bake has it
+   const auto tWork = std::filesystem::last_write_time(work / "fondo.json", e1);
+   const auto tSample = std::filesystem::last_write_time(sample / "fondo.json", e2);
+   if (e1 && e2)
    {
-      ImGui::TextDisabled("Color sample: after Export 2D > Bake static table.");
+      ImGui::TextDisabled("Color sample: being made...");
       sampler.reset();
       loadedFrom.clear();
       return;
    }
-   if (loadedFrom != work || loadedTime != t)
+   const bool useSample = e1 || (!e2 && tSample > tWork);
+   const std::filesystem::path from = useSample ? sample : work;
+   const auto t = useSample ? tSample : tWork;
+   if (loadedFrom != from || loadedTime != t)
    {
-      loadedFrom = work;
+      loadedFrom = from;
       loadedTime = t;
-      Export2D::LoadColorSample(work, 220, hdr, w, h);
+      Export2D::LoadColorSample(from, 400, hdr, w, h);
       sampler.reset();
    }
    if (hdr.empty() || !g_pplayer)
@@ -428,11 +476,37 @@ static void ColorSample(const std::filesystem::path& tablePath, const ScreenSetu
       lastC = ss.contrast;
       lastS = ss.saturation;
    }
-   const float dispH = 260.f * ImGui::GetIO().FontGlobalScale;
-   const float dispW = dispH * (float)w / (float)std::max(1, h);
+   float dispH = maxH, dispW = dispH * (float)w / (float)std::max(1, h);
+   if (dispW > maxW)
+   {
+      dispW = maxW;
+      dispH = dispW * (float)h / (float)std::max(1, w);
+   }
    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.f, (ImGui::GetContentRegionAvail().x - dispW) * 0.5f));
    ImGui::Image(ImTextureRef(sampler), ImVec2(dispW, dispH));
 }
+
+// Group of settings that can be closed: arrow down = open (content shown), arrow up = closed. Kept open or closed
+// for the session (ImGui state storage of the panel window)
+static bool Group(const char* title)
+{
+   ImGuiStorage* const st = ImGui::GetStateStorage();
+   const ImGuiID id = ImGui::GetID(title);
+   bool open = st->GetBool(id, true);
+   ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_Header));
+   ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, ImVec2(0.f, 0.5f));
+   const string label = string(open ? ICON_LC_CHEVRON_DOWN : ICON_LC_CHEVRON_UP) + "  " + title + "##grp";
+   if (ImGui::Button(label.c_str(), ImVec2(-FLT_MIN, 0.f)))
+   {
+      open = !open;
+      st->SetBool(id, open);
+   }
+   ImGui::PopStyleVar();
+   ImGui::PopStyleColor();
+   return open;
+}
+
+static bool s_sampleAsked = false; // the color sample of this table was asked once (quick bake when there is none)
 
 static void RenderScreenPanel(PinTable* table)
 {
@@ -449,7 +523,7 @@ static void RenderScreenPanel(PinTable* table)
       ImGui::SetNextWindowFocus();
    }
    wasShown = s_showScreen;
-   ImGui::SetNextWindowSize(ImVec2(560.f, std::min(980.f, ImGui::GetMainViewport()->WorkSize.y - 40.f)), ImGuiCond_FirstUseEver);
+   ImGui::SetNextWindowSize(ImVec2(900.f, std::min(900.f, ImGui::GetMainViewport()->WorkSize.y - 40.f)), ImGuiCond_FirstUseEver);
    if (!ImGui::Begin("Screen and Framing (2D export)", &s_showScreen))
    {
       ImGui::End();
@@ -470,9 +544,10 @@ static void RenderScreenPanel(PinTable* table)
       s_saved = s_ss;
       s_saveAfterFit = autoFit;
       s_screenTable = tablePath;
+      s_sampleAsked = false;
+      LoadBounds(tablePath);
    }
    ScreenSetup& ss = s_ss;
-   bool changed = false;
    if (s_measureDone.exchange(false))
    {
       try
@@ -489,7 +564,6 @@ static void RenderScreenPanel(PinTable* table)
             ss.backglass = { ss.backglass.on, 0.f, 0.f, 1.f, ss.band };
          else
             ss.backglass = { ss.backglass.on, 0.3f, 0.f, 0.4f, 0.13f };
-         changed = true;
          if (s_saveAfterFit)
          {
             SaveScreen(tablePath, ss);
@@ -498,77 +572,85 @@ static void RenderScreenPanel(PinTable* table)
       }
       catch (const std::exception&) { }
       s_saveAfterFit = false;
+      LoadBounds(tablePath);
    }
-   ImGui::TextWrapped("Choose the screen the game will run on, then place the table and the backglass. These are starting values: you can change all of them.");
-
-   ImGui::SeparatorText("1. Screen");
-   if (ImGui::BeginCombo("Device", s_devices[ss.device].name))
-   {
-      for (int i = 0; i <= CUSTOM_DEVICE; i++)
-         if (ImGui::Selectable(s_devices[i].name, i == ss.device))
-         {
-            ss.device = i;
-            if (s_devices[i].w > 0)
-            {
-               ss.width = s_devices[i].w;
-               ss.height = s_devices[i].h;
-               autoFit = true; // new screen: fit the table to it again
-            }
-            changed = true;
-         }
-      ImGui::EndCombo();
-   }
-   int size[2] = { ss.width, ss.height };
-   if (ImGui::InputInt2("Width x height (pixels)", size))
-   {
-      ss.width = clamp(size[0], 100, 8192);
-      ss.height = clamp(size[1], 100, 8192);
-      if (ss.device != CUSTOM_DEVICE && (ss.width != s_devices[ss.device].w || ss.height != s_devices[ss.device].h))
-         ss.device = CUSTOM_DEVICE;
-      changed = true;
-   }
-   if (ImGui::IsItemDeactivatedAfterEdit())
-      autoFit = true;
-   int bakeW, bakeH, wndW, wndH;
-   BakeSize(ss, bakeW, bakeH, wndW, wndH);
-   ImGui::TextDisabled("Baked images: %d x %d pixels%s", bakeW, bakeH, std::max(ss.width, ss.height) > MAX_BAKE ? " (reduced, enough for this screen)" : "");
-   if (ss.width > ss.height)
-      ImGui::TextWrapped("Note: this is a landscape screen. Pinball tables are tall: if the display can be turned, choose its portrait size.");
-
    const bool canRunPanel = !s_running && s_pending.empty() && s_panelRequest.empty();
-   ImGui::BeginDisabled(!canRunPanel);
-   if (ImGui::Button(ICON_LC_MOVE " Fit the table to the screen"))
-      autoFit = true;
-   ImGui::EndDisabled();
-   ImGui::SameLine();
-   ImGui::TextDisabled("(?)");
-   if (ImGui::IsItemHovered())
-      ImGui::SetTooltip("Automatic: the table fills the screen width, from the bottom edge up to the band\n(band 0 %% = up to the top edge; the backglass then goes over the top of the table).\nIt chooses the viewer height for that. Done by itself when you choose a screen.");
 
-   ImGui::SeparatorText("2. Top band (free space above the table)");
-   changed |= SliderPct("Band height", &ss.band, 0.f, 40.f, "%.0f %% of the screen");
-   ImGui::TextDisabled("0 %% = the table takes the whole height. Fit keeps this space.");
+   // Two columns: the settings (groups that can be closed, scrolling) and, always in view, the layout, the color
+   // sample, the preview and the preferences
+   const float rightW = 300.f * ImGui::GetIO().FontGlobalScale;
+   ImGui::BeginChild("settings", ImVec2(-rightW - ImGui::GetStyle().ItemSpacing.x, 0.f), ImGuiChildFlags_None);
 
-   ImGui::SeparatorText("3. Table view");
-   ImGui::TextWrapped("\"Fit the table to the screen\" makes it fill the width, from the bottom edge up to the band, without stretching it. These settings change only the view: the real sizes of the table and its parts never change.");
-   changed |= ImGui::SliderFloat("Viewer height", &ss.viewerZ, 30.f, 150.f, "%.0f cm (higher = flatter, longer table)", ImGuiSliderFlags_AlwaysClamp);
-   changed |= ImGui::SliderFloat("Table tilt", &ss.tilt, -30.f, 30.f, "%.0f degrees", ImGuiSliderFlags_AlwaysClamp);
-   if (ImGui::IsItemHovered())
-      ImGui::SetTooltip("VPX screen inclination: the table seen more raised or more lowered.\nAfter changing it, press \"Fit the table to the screen\" again.");
-   changed |= SliderPct("Zoom", &ss.zoom, 50.f, 150.f);
-   changed |= SliderPct("Move left / right", &ss.moveX, -25.f, 25.f, "%+.0f %%");
-   changed |= SliderPct("Move down / up", &ss.moveY, -25.f, 25.f, "%+.0f %%");
-   changed |= SliderPct("Width", &ss.stretchX, 70.f, 130.f, "%.0f %% (100 = not stretched)");
-   if (ImGui::IsItemHovered())
-      ImGui::SetTooltip("Stretches the table on screen to the left and right, around its center.\nView only: round parts become a little oval.");
-   changed |= SliderPct("Height", &ss.stretchY, 70.f, 130.f, "%.0f %% (100 = not stretched)");
-   if (ImGui::IsItemHovered())
-      ImGui::SetTooltip("Stretches the table on screen upwards, from its bottom edge (the flippers stay in place).\nView only: round parts become a little oval.");
-
-   ImGui::SeparatorText("4. Backglass (video / image)");
-   ImGui::TextWrapped("In the band, or over the top of the table when there is no band.");
-   changed |= AreaControls("bg", ss.backglass, "Show the backglass", ss.band);
+   if (Group("1. Screen"))
    {
+      if (ImGui::BeginCombo("Device", s_devices[ss.device].name))
+      {
+         for (int i = 0; i <= CUSTOM_DEVICE; i++)
+            if (ImGui::Selectable(s_devices[i].name, i == ss.device))
+            {
+               ss.device = i;
+               if (s_devices[i].w > 0)
+               {
+                  ss.width = s_devices[i].w;
+                  ss.height = s_devices[i].h;
+                  autoFit = true; // new screen: fit the table to it again
+               }
+            }
+         ImGui::EndCombo();
+      }
+      int size[2] = { ss.width, ss.height };
+      if (ImGui::InputInt2("Width x height (pixels)", size))
+      {
+         ss.width = clamp(size[0], 100, 8192);
+         ss.height = clamp(size[1], 100, 8192);
+         if (ss.device != CUSTOM_DEVICE && (ss.width != s_devices[ss.device].w || ss.height != s_devices[ss.device].h))
+            ss.device = CUSTOM_DEVICE;
+      }
+      if (ImGui::IsItemDeactivatedAfterEdit())
+         autoFit = true;
+      int bakeW, bakeH, wndW, wndH;
+      BakeSize(ss, bakeW, bakeH, wndW, wndH);
+      ImGui::TextDisabled("Baked images: %d x %d pixels%s", bakeW, bakeH, std::max(ss.width, ss.height) > MAX_BAKE ? " (reduced, enough for this screen)" : "");
+      if (ss.width > ss.height)
+         ImGui::TextWrapped("Note: this is a landscape screen. Pinball tables are tall: if the display can be turned, choose its portrait size.");
+      ImGui::BeginDisabled(!canRunPanel);
+      if (ImGui::Button(ICON_LC_MOVE " Fit the table to the screen"))
+         autoFit = true;
+      ImGui::EndDisabled();
+      ImGui::SameLine();
+      ImGui::TextDisabled("(?)");
+      if (ImGui::IsItemHovered())
+         ImGui::SetTooltip("Automatic: the table fills the screen width, from the bottom edge up to the band\n(band 0 %% = up to the top edge; the backglass then goes over the top of the table).\nIt chooses the viewer height for that. Done by itself when you choose a screen.");
+   }
+
+   if (Group("2. Top band (free space above the table)"))
+   {
+      SliderPct("Band height", &ss.band, 0.f, 40.f, "%.0f %% of the screen");
+      ImGui::TextDisabled("0 %% = the table takes the whole height. Fit keeps this space.");
+   }
+
+   if (Group("3. Table view"))
+   {
+      ImGui::TextWrapped("These settings change only the view: the real sizes of the table and its parts never change.");
+      ImGui::SliderFloat("Viewer height", &ss.viewerZ, 30.f, 150.f, "%.0f cm (higher = flatter, longer table)", ImGuiSliderFlags_AlwaysClamp);
+      ImGui::SliderFloat("Table tilt", &ss.tilt, -30.f, 30.f, "%.0f degrees", ImGuiSliderFlags_AlwaysClamp);
+      if (ImGui::IsItemHovered())
+         ImGui::SetTooltip("VPX screen inclination: the table seen more raised or more lowered.\nAfter changing it (or the viewer height), press \"Fit the table to the screen\" again.");
+      SliderPct("Zoom", &ss.zoom, 50.f, 150.f);
+      SliderPct("Move left / right", &ss.moveX, -25.f, 25.f, "%+.0f %%");
+      SliderPct("Move down / up", &ss.moveY, -25.f, 25.f, "%+.0f %%");
+      SliderPct("Width", &ss.stretchX, 70.f, 130.f, "%.0f %% (100 = not stretched)");
+      if (ImGui::IsItemHovered())
+         ImGui::SetTooltip("Stretches the table on screen to the left and right, around its center.\nView only: round parts become a little oval.");
+      SliderPct("Height", &ss.stretchY, 70.f, 130.f, "%.0f %% (100 = not stretched)");
+      if (ImGui::IsItemHovered())
+         ImGui::SetTooltip("Stretches the table on screen upwards, from its bottom edge (the flippers stay in place).\nView only: round parts become a little oval.");
+   }
+
+   if (Group("4. Backglass (video / image)"))
+   {
+      ImGui::TextWrapped("In the band, or over the top of the table when there is no band.");
+      AreaControls("bg", ss.backglass, "Show the backglass", ss.band);
       // The backglass shows the table's PUP videos (folder 'pupvideos') or its B2S image ('<table>.directb2s'), next to the table
       std::error_code ec;
       const std::filesystem::path dir = tablePath.parent_path();
@@ -580,50 +662,64 @@ static void RenderScreenPanel(PinTable* table)
       }
    }
 
-   ImGui::SeparatorText("5. Score display (optional)");
-   changed |= AreaControls("score", ss.score, "Show the score display", ss.band);
-   ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-   ImGui::TextWrapped("Only for tables that send a score display (DMD or alphanumeric). Tables that draw the score on the playfield leave it empty.");
-   ImGui::PopStyleColor();
+   if (Group("5. Score display (optional)"))
+   {
+      AreaControls("score", ss.score, "Show the score display", ss.band);
+      ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+      ImGui::TextWrapped("Only for tables that send a score display (DMD or alphanumeric). Tables that draw the score on the playfield leave it empty.");
+      ImGui::PopStyleColor();
+   }
 
-   ImGui::SeparatorText("6. Colors");
-   changed |= SliderPct("Brightness", &ss.brightness, 20.f, 200.f);
-   if (ImGui::IsItemHovered())
-      ImGui::SetTooltip("VPX camera exposure: seen in the preview and in the 2D export.");
-   changed |= SliderPct("Contrast", &ss.contrast, 50.f, 200.f);
-   changed |= SliderPct("Saturation", &ss.saturation, 0.f, 200.f);
-   ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-   ImGui::TextWrapped("Contrast and saturation are not VPX settings: they are applied to the 2D export only (not in the preview). The sample below shows them.");
-   ImGui::PopStyleColor();
-   ColorSample(tablePath, ss);
+   if (Group("6. Colors"))
+   {
+      SliderPct("Brightness", &ss.brightness, 20.f, 200.f);
+      if (ImGui::IsItemHovered())
+         ImGui::SetTooltip("VPX camera exposure: seen in the preview, in the color sample and in the 2D export.");
+      SliderPct("Contrast", &ss.contrast, 50.f, 200.f);
+      SliderPct("Saturation", &ss.saturation, 0.f, 200.f);
+      ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+      ImGui::TextWrapped("The color sample on the right shows all three at once, exactly as the 2D export makes them. The VPX preview shows the brightness only (VPX has no contrast or saturation setting).");
+      ImGui::PopStyleColor();
+      ImGui::BeginDisabled(!canRunPanel);
+      if (ImGui::Button(ICON_LC_REFRESH_CW " Remake the color sample"))
+         s_panelRequest = "campione";
+      ImGui::EndDisabled();
+      if (ImGui::IsItemHovered())
+         ImGui::SetTooltip("A quick bake of the table (a few seconds), kept apart from the real bake.\nUseful after changing the table or the framing.");
+   }
+   ImGui::EndChild();
 
+   ImGui::SameLine();
+   ImGui::BeginChild("always", ImVec2(0.f, 0.f), ImGuiChildFlags_None);
+   const float availH = ImGui::GetContentRegionAvail().y;
    ImGui::SeparatorText("Layout");
-   DrawLayout(ss);
+   DrawLayout(ss, rightW - 10.f, std::max(120.f, availH * 0.40f));
+   ImGui::SeparatorText("Colors");
+   ColorSample(tablePath, ss, rightW - 10.f, std::max(80.f, availH * 0.25f));
 
-   ImGui::SeparatorText("Check");
+   ImGui::Separator();
    const bool canRun = !s_running && s_pending.empty();
    ImGui::BeginDisabled(!canRun);
-   if (ImGui::Button(ICON_LC_PLAY " Preview in VPX (play)"))
+   if (ImGui::Button(ICON_LC_PLAY " Preview in VPX (play)", ImVec2(-FLT_MIN, 0.f)))
       s_panelRequest = "anteprima";
    ImGui::EndDisabled();
-   ImGui::TextWrapped("The preview opens the table in a separate window with these settings (saved or not). Close it with Esc, then Quit.");
+   if (ImGui::IsItemHovered())
+      ImGui::SetTooltip("Opens the table in a separate window with these settings (saved or not).\nClose it with Esc, then Quit.");
 
-   ImGui::SeparatorText("Preferences");
    const bool unsaved = !SameSetup(ss, s_saved);
    ImGui::BeginDisabled(!unsaved);
-   if (ImGui::Button(ICON_LC_SAVE " Save preferences"))
+   if (ImGui::Button(ICON_LC_SAVE " Save preferences", ImVec2(-FLT_MIN, 0.f)))
    {
       SaveScreen(tablePath, ss);
       s_saved = ss;
    }
    ImGui::EndDisabled();
-   ImGui::SameLine();
    if (unsaved)
       ImGui::TextColored(ImVec4(1.f, 0.75f, 0.3f, 1.f), "Changes not saved");
    else
-      ImGui::TextDisabled("Saved: they come back when the editor is opened again");
+      ImGui::TextDisabled("Saved (kept when the editor closes)");
    ImGui::BeginDisabled(!canRunPanel);
-   if (ImGui::Button(ICON_LC_UNDO_2 " Reset to the standard front 2D view..."))
+   if (ImGui::Button(ICON_LC_UNDO_2 " Reset to standard front 2D...", ImVec2(-FLT_MIN, 0.f)))
       ImGui::OpenPopup("Reset the view?");
    ImGui::EndDisabled();
    if (ImGui::BeginPopupModal("Reset the view?", nullptr, ImGuiWindowFlags_AlwaysAutoResize))
@@ -634,7 +730,6 @@ static void RenderScreenPanel(PinTable* table)
          ss = StandardSetup(ss);
          s_saveAfterFit = true; // saved once the fit is done
          autoFit = true;
-         changed = true;
          ImGui::CloseCurrentPopup();
       }
       ImGui::SameLine();
@@ -642,15 +737,26 @@ static void RenderScreenPanel(PinTable* table)
          ImGui::CloseCurrentPopup();
       ImGui::EndPopup();
    }
-   ImGui::TextWrapped("The bake steps (Export 2D menu) use the saved preferences. After saving new ones, bake again with Export 2D > Bake all steps.");
+   ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+   ImGui::TextWrapped("The bake steps (Export 2D menu) use the saved preferences.");
+   ImGui::PopStyleColor();
    {
       std::lock_guard lock(s_mutex);
       if (!s_status.empty())
          ImGui::TextDisabled("%s", s_status.c_str());
    }
-   (void)changed;
+   ImGui::EndChild();
+
    if (autoFit && canRunPanel)
       s_panelRequest = "misura";
+   else if (!s_sampleAsked && canRunPanel)
+   {
+      // No color sample yet for this table: a quick bake of the static table (a few seconds), apart from the real bake
+      s_sampleAsked = true;
+      std::error_code e1, e2;
+      if (!std::filesystem::exists(WorkFolder(tablePath) / "fondo.json", e1) && !std::filesystem::exists(SampleFolder(tablePath) / "fondo.json", e2))
+         s_panelRequest = "campione";
+   }
    ImGui::End();
 }
 
@@ -682,7 +788,12 @@ static void Launch(const std::filesystem::path& tablePath, const string& step)
       o << "VPX_EXPORT2D_FASCIA=" << setup.band << " ";
       fitEnv = o.str();
    }
-   const string env = preview ? ""s : fitEnv + "VPX_EXPORT2D=" + Quote(work) + " VPX_EXPORT2D_PASSO=" + step + " timeout 1800 ";
+   // Color sample: the static table step, baked in its own folder (the real bake is not touched)
+   const bool sample = step == "campione";
+   if (sample)
+      std::filesystem::create_directories(work / "campione", ec);
+   const string env = preview ? ""s
+      : fitEnv + "VPX_EXPORT2D=" + Quote(sample ? work / "campione" : work) + " VPX_EXPORT2D_PASSO=" + (sample ? "fondo"s : step) + " timeout 1800 ";
    const string cmd = "cd " + Quote(exe.parent_path()) + " && " + env + Quote(exe) + " -PrefPath "
       + Quote(prefs) + "/ -Ini " + Quote(profile) + " -Play " + Quote(tablePath) + " > " + Quote(log) + " 2>&1";
    s_running = true;
@@ -721,6 +832,8 @@ static void Launch(const std::filesystem::path& tablePath, const string& step)
          }
          else if (step == "anteprima")
             res = "Preview closed";
+         else if (step == "campione")
+            res = text.find("asset register updated") != string::npos ? "Color sample ready"s : "Color sample failed, see " + PathToUTF8(log.filename());
          else if (step == "misura")
          {
             res = std::filesystem::exists(work / "misura.json") ? "Table fitted to the screen" : "Error while fitting, see " + PathToUTF8(log.filename());

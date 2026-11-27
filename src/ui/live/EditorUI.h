@@ -513,6 +513,11 @@ private:
    // by the stable leaf id, created when a leaf appears and dropped when it is removed or retyped.
    std::unique_ptr<EditorAreaView> CreateAreaView(AreaType type);
    std::unordered_map<int, std::unique_ptr<EditorAreaView>> m_areaViews;
+
+   // First opening of each table in the editor (see OnTableOpened): the views frame it once
+   void OnTableOpened();
+   const PinTable *m_openedTable = nullptr;
+   unsigned int m_tableOpenCount = 0;
    static const char *AreaTypeName(AreaType type);
    static const char *AreaTypeIcon(AreaType type); // Lucide icon of the editor type switcher
    static bool IsAreaTypeImplemented(AreaType type); // Types a leaf may take through the editor type switcher

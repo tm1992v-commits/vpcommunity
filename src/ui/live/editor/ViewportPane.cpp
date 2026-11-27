@@ -2115,6 +2115,14 @@ DragPoint* ViewportPane::HitTestDragPoint(const ImVec2& mousePos) const
 
 void ViewportPane::RenderUI(ImDrawList* const overlayDrawList)
 {
+   // A table opened for the first time in the editor: frame its playfield from the top (see EditorUI::OnTableOpened)
+   if (m_framedTableOpen != m_editor.m_tableOpenCount && m_cameraValid && m_viewType == ViewMode::EditorCam && m_imageRect.Height() > 0.f)
+   {
+      m_framedTableOpen = m_editor.m_tableOpenCount;
+      m_predefinedView = PredefinedView::None;
+      SetPlayfieldCamera(); // Top view orientation
+      FrameAll(); // Whole table in view (Home), with this pane's own projection
+   }
    if (!m_cameraValid)
    {
       // First use: clone the camera of the current target pane (split panes share the setup, like

@@ -166,6 +166,9 @@ void EditorUI::Open()
    ImGui::GetIO().ClearEventsQueue();
    ImGui::GetIO().ClearInputKeys();
 
+   if (!IsInspectMode())
+      OnTableOpened();
+
    if (IsInspectMode())
    {
       // Inspecting a live copy (play testing): use the normal player camera view with default shading
@@ -178,6 +181,30 @@ void EditorUI::Open()
       // The playfield fit needs a bound viewport pane with a valid image rect: defer to the first rendered frame
       m_fitPlayfieldCamera = true;
    }
+}
+
+// First opening of a table in the editor (given at start or loaded with File > Open / Recent):
+// - tables made with the Win32 editor often keep most parts hidden there (its layers, saved per part as the editor
+//   visibility): this editor honors it, so the table looked empty. They are all shown, like Alt+H;
+// - the editor views frame the playfield from the top (a camera kept from another table, orbited or zoomed
+//   elsewhere, could leave this table out of view).
+// Done once per table: returning from a play test keeps the parts the user hid.
+void EditorUI::OnTableOpened()
+{
+   PinTable *const table = m_table->m_liveBaseTable ? m_table->m_liveBaseTable : m_table;
+   if (table == m_openedTable)
+      return;
+   m_openedTable = table;
+   m_tableOpenCount++;
+   int hidden = 0;
+   for (IEditable *const part : table->GetParts())
+      if (part->GetItemType() != eItemPartGroup && !part->IsUIVisible(false))
+      {
+         part->SetUIVisible(true);
+         hidden++;
+      }
+   if (hidden > 0)
+      m_liveUI.PushNotification(std::to_string(hidden) + " parts were saved hidden in the editor (Win32 editor layers): shown. H hides the selected parts, Alt+H shows all.", 10000);
 }
 
 void EditorUI::Close()
