@@ -2,6 +2,8 @@
 
 #pragma once
 
+#include <set>
+
 #include "input/InputManager.h"
 #include "core/pinundo.h"
 #include "imgui/imgui.h"
@@ -518,6 +520,8 @@ private:
    void OnTableOpened();
    const PinTable *m_openedTable = nullptr;
    unsigned int m_tableOpenCount = 0;
+   bool m_showHiddenPending = false;
+   std::set<std::pair<int, int>> m_framedLeaves; // (page, leaf) panes that already framed the opened table
    static const char *AreaTypeName(AreaType type);
    static const char *AreaTypeIcon(AreaType type); // Lucide icon of the editor type switcher
    static bool IsAreaTypeImplemented(AreaType type); // Types a leaf may take through the editor type switcher

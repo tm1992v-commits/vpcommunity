@@ -77,6 +77,7 @@ public:
    void ResetCameraFromPlayer();
    void SetBackdropCamera();
    void SetPlayfieldCamera();
+   void MarkTableFramed(unsigned int tableOpenCount) { m_framedTableOpen = tableOpenCount; } // No framing: the pane keeps its restored camera
    void SetView(PredefinedView view); // Axis aligned orthographic view, keeping the orbit target and distance
    void AnimateViewTo(PredefinedView view); // Same snap as SetView, animated (gizmo click, numpad 1/3/7, View menu)
    // The pane's view mode is fixed by its area type: there is no camera mode cycle anymore

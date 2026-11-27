@@ -185,7 +185,7 @@ void EditorUI::Open()
 
 // First opening of a table in the editor (given at start or loaded with File > Open / Recent):
 // - tables made with the Win32 editor often keep most parts hidden there (its layers, saved per part as the editor
-//   visibility): this editor honors it, so the table looked empty. They are all shown, like Alt+H;
+//   visibility): this editor honors it, so the table looked empty. The ones visible in game are shown;
 // - the editor views frame the playfield from the top (a camera kept from another table, orbited or zoomed
 //   elsewhere, could leave this table out of view).
 // Done once per table: returning from a play test keeps the parts the user hid.
@@ -196,15 +196,8 @@ void EditorUI::OnTableOpened()
       return;
    m_openedTable = table;
    m_tableOpenCount++;
-   int hidden = 0;
-   for (IEditable *const part : table->GetParts())
-      if (part->GetItemType() != eItemPartGroup && !part->IsUIVisible(false))
-      {
-         part->SetUIVisible(true);
-         hidden++;
-      }
-   if (hidden > 0)
-      m_liveUI.PushNotification(std::to_string(hidden) + " parts were saved hidden in the editor (Win32 editor layers): shown. H hides the selected parts, Alt+H shows all.", 10000);
+   m_framedLeaves.clear();
+   m_showHiddenPending = true; // Done once the editor list of the parts is built (UpdateEditableList)
 }
 
 void EditorUI::Close()
@@ -2848,6 +2841,24 @@ void EditorUI::UpdateEditableList()
       for (size_t i = 0; i < sorted.size(); i++)
          m_editables[i] = std::move(sorted[i].second);
    }
+   if (m_showHiddenPending)
+   {
+      // See OnTableOpened: the parts hidden in the editor but visible in game are shown; the parts the game does
+      // not show either (invisible walls, helpers) stay hidden, as their author left them
+      m_showHiddenPending = false;
+      int shown = 0;
+      for (const auto &uiPart : m_editables)
+      {
+         IEditable *const part = uiPart->GetEditable();
+         if (part->GetItemType() != eItemPartGroup && !part->IsUIVisible(false) && uiPart->IsAuthoredVisible())
+         {
+            part->SetUIVisible(true);
+            shown++;
+         }
+      }
+      if (shown > 0)
+         m_liveUI.PushNotification(std::to_string(shown) + " parts hidden in the editor (Win32 editor layers) are visible in game: shown. Alt+H shows all, H hides the selected parts.", 10000);
+   }
 }
 
 bool EditorUI::GetSelectionTransform(Matrix3D &transform) const
@@ -3816,6 +3827,10 @@ void EditorUI::RenderAreas()
          // A leaf restored from the persisted layout may carry its view's setup (the 3D view's camera, shading, ...)
          if (const AreaNode *const node = m_layout.Find(leaf.id); node != nullptr)
             it->second->LoadSetup(node->data);
+         // Panes are created again at each page (layout) switch: a pane frames the opened table only the first
+         // time its page shows it, then it keeps the camera the user left (saved with the page)
+         if (auto *const vp = dynamic_cast<ViewportPane *>(it->second.get()); vp != nullptr && !m_framedLeaves.insert({ m_activeLayoutIndex, leaf.id }).second)
+            vp->MarkTableFramed(m_tableOpenCount);
          if (m_outlinerFocusPending)
             if (auto *const op = dynamic_cast<OutlinerPanel *>(it->second.get()); op != nullptr)
             {
