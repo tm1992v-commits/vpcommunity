@@ -29,7 +29,7 @@
 #include <thread>
 #include <nlohmann/json.hpp>
 
-// Export 2D menu (private 2D export experiment, not upstream VPX): each step bakes the saved table in a separate VPX
+// Export 2D menu (VPCommunity 2D export, not upstream VPX): each step bakes the saved table in a separate VPX
 // process (the editor stays open), in the folder '<table>_2d_lavoro'; 'Check & Export' writes '<table>_2d'.
 namespace Export2DMenu
 {

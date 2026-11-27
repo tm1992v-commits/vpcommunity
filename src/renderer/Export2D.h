@@ -1,7 +1,7 @@
 // license:GPLv3+
 // Export2D: saves the fully accumulated static prepass (color + depth) of the playfield view to files, so that a
 // 2D runtime can reuse it instead of rendering the static parts. Activated by the VPX_EXPORT2D environment variable
-// (value = output folder). Part of the private 2D pinball export experiment (not upstream VPX).
+// (value = output folder). Part of the VPCommunity 2D export (not upstream VPX).
 
 #pragma once
 

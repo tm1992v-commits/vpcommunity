@@ -1448,7 +1448,7 @@ static bool BakeFinal()
       }
    }
 
-   // One ball image only (Carmelo 27/11: the ball changed look while moving between the baked positions): the whole baked
+   // One ball image only (user test 27/11: the ball changed look while moving between the baked positions): the whole baked
    // ball nearest the middle of the table, cut to a clean disc (no table around it, soft edge) from the baking camera
    {
       int best = -1;
