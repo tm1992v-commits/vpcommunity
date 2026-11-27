@@ -17,6 +17,7 @@
 #include "math/ModelViewProj.h"
 #include "renderer/RenderDevice.h"
 #include "renderer/RenderTarget.h"
+#include "renderer/Renderer.h"
 #include "renderer/Texture.h"
 #include "utils/BiffWriter.h"
 
@@ -824,14 +825,108 @@ static bool ReadBinary(const std::filesystem::path& p, std::vector<uint8_t>& out
 }
 
 // Linear HDR color -> 8 bits sRGB (Reinhard, as the preview). TODO: the same tonemap as VPX
+// Picture settings of the final export (file regolazioni_2d.json in the work folder, written with the defaults the
+// first time): brightness (exposure), contrast and saturation, and the tonemapper (agx as VPX by default, or reinhard).
+// Only the final step uses them: changing them redoes the export only (a few seconds), not the baking steps
+struct PictureSettings
+{
+   float luminosita = 1.f, contrasto = 1.f, saturazione = 1.f;
+   bool agx = true;
+};
+static PictureSettings s_pic;
+
+static void LoadPictureSettings()
+{
+   s_pic = PictureSettings();
+   const std::filesystem::path file = s_folder / "regolazioni_2d.json";
+   try
+   {
+      std::ifstream f(file);
+      if (f)
+      {
+         const nlohmann::json j = nlohmann::json::parse(f);
+         s_pic.luminosita = std::clamp(j.value("luminosita", 1.f), 0.1f, 8.f);
+         s_pic.contrasto = std::clamp(j.value("contrasto", 1.f), 0.2f, 3.f);
+         s_pic.saturazione = std::clamp(j.value("saturazione", 1.f), 0.f, 3.f);
+         s_pic.agx = j.value("tonemap", "agx"s) != "reinhard";
+         PLOGI << "Export2D: picture settings brightness " << s_pic.luminosita << " contrast " << s_pic.contrasto << " saturation " << s_pic.saturazione << (s_pic.agx ? " AgX" : " Reinhard");
+         return;
+      }
+   }
+   catch (const std::exception&)
+   {
+      PLOGE << "Export2D: regolazioni_2d.json not readable, defaults used";
+      return;
+   }
+   std::ofstream f(file, std::ios::trunc);
+   f << "{\n  \"luminosita\": 1.0,\n  \"contrasto\": 1.0,\n  \"saturazione\": 1.0,\n  \"tonemap\": \"agx\"\n}\n";
+}
+
+// AgX tonemapper of VPX (shaders/bgfx/fs_pp_tonemap.sc, allenwp curve with the parameters of PrecompAgXTonemap)
+static void AgX(const float* in, float* out)
+{
+   static const float inset[3][3] = { { 0.544814746488245f, 0.140416948464053f, 0.0888104196149096f }, { 0.373787398372697f, 0.754137554567394f, 0.178871756420858f },
+      { 0.0813978551390581f, 0.105445496968552f, 0.732317823964232f } };
+   static const float outset[3][3] = { { 1.96488741169489f, -0.299313364904742f, -0.164352742528393f }, { -0.855988495690215f, 1.32639796461980f, -0.238183969428088f },
+      { -0.108898916004672f, -0.0270845997150571f, 1.40253671195648f } };
+   static float prm[4];
+   static bool init = false;
+   if (!init)
+   {
+      PrecompAgXTonemap(prm);
+      init = true;
+   }
+   const float cross = 0.18f, shoulderMax = 1.f - cross;
+   float c[3], t[3];
+   for (int k = 0; k < 3; k++)
+      c[k] = std::max(in[k], 0.f);
+   for (int j = 0; j < 3; j++) // row vector times matrix (mul(color, M) in the shader)
+      t[j] = c[0] * inset[0][j] + c[1] * inset[1][j] + c[2] * inset[2][j];
+   for (float& x : t)
+   {
+      if (x >= cross)
+      {
+         const float sl = prm[2] * (x - cross);
+         x = sl * (1.f + (x - cross) / prm[3]) / (1.f + sl / shoulderMax) + cross;
+      }
+      else
+      {
+         const float p = std::pow(x, prm[0]);
+         x = p / (p + prm[1]);
+      }
+      x = std::min(x, 1.f);
+   }
+   for (int j = 0; j < 3; j++)
+      out[j] = t[0] * outset[0][j] + t[1] * outset[1][j] + t[2] * outset[2][j];
+}
+
 static void Tonemap(const float* c, uint8_t* o)
 {
+   float v[3];
+   const float in[3] = { c[0] * s_pic.luminosita, c[1] * s_pic.luminosita, c[2] * s_pic.luminosita };
+   if (s_pic.agx)
+      AgX(in, v);
+   else
+      for (int k = 0; k < 3; k++)
+      {
+         const float x = std::max(in[k], 0.f);
+         v[k] = x / (1.f + x);
+      }
+   for (float& x : v) // linear to sRGB
+   {
+      x = std::clamp(x, 0.f, 1.f);
+      x = x <= 0.0031308f ? x * 12.92f : 1.055f * std::pow(x, 1.f / 2.4f) - 0.055f;
+   }
+   if (s_pic.saturazione != 1.f)
+   {
+      const float l = 0.2126f * v[0] + 0.7152f * v[1] + 0.0722f * v[2];
+      for (float& x : v)
+         x = l + (x - l) * s_pic.saturazione;
+   }
    for (int k = 0; k < 3; k++)
    {
-      float v = std::max(c[k], 0.f);
-      v = v / (1.f + v);
-      v = v <= 0.0031308f ? v * 12.92f : 1.055f * std::pow(v, 1.f / 2.4f) - 0.055f;
-      o[k] = (uint8_t)std::clamp(v * 255.f + 0.5f, 0.f, 255.f);
+      const float x = (v[k] - 0.5f) * s_pic.contrasto + 0.5f;
+      o[k] = (uint8_t)std::clamp(x * 255.f + 0.5f, 0.f, 255.f);
    }
 }
 
@@ -893,6 +988,7 @@ static bool BallFrameWhole(const nlohmann::json& list, int w, int h)
 static bool BakeFinal()
 {
    constexpr float soglia = 60.f; // height above which the old 'sopra' layer covers the ball (kept for old runtimes)
+   LoadPictureSettings();
    nlohmann::json info;
    try
    {
@@ -1149,6 +1245,68 @@ static bool BakeFinal()
          if (kind == "riposo" || (kind == "luce" && maxAdd < 3))
             continue;
          imgs.push_back(std::move(img));
+      }
+   }
+
+   // One ball image only (Carmelo 27/11: the ball changed look while moving between the baked positions): the whole baked
+   // ball nearest the middle of the table, cut to a clean disc (no table around it, soft edge) from the baking camera
+   {
+      int best = -1;
+      double bestD = 1e30;
+      for (size_t n = 0; n < imgs.size(); n++)
+         if (imgs[n].e.value("tipo", ""s) == "palla")
+         {
+            const double dx = imgs[n].e.value("bx", 0.f) - 476.0, dy = imgs[n].e.value("by", 0.f) - 1269.0;
+            if (dx * dx + dy * dy < bestD)
+            {
+               bestD = dx * dx + dy * dy;
+               best = (int)n;
+            }
+         }
+      if (best >= 0)
+      {
+         const Img src = imgs[best];
+         auto proj = [&VP, W, H](double x, double y, double z, double& px, double& py)
+         {
+            double q[4];
+            for (int k = 0; k < 4; k++)
+               q[k] = x * VP[k] + y * VP[4 + k] + z * VP[8 + k] + VP[12 + k];
+            px = (q[0] / q[3] + 1.0) * 0.5 * W;
+            py = (1.0 - q[1] / q[3]) * 0.5 * H;
+         };
+         const double bx = src.e.value("bx", 0.f), by = src.e.value("by", 0.f);
+         double cx, cy, ex, ey;
+         proj(bx, by, 25.0, cx, cy);
+         proj(bx + 25.0, by, 25.0, ex, ey);
+         const double R = fabs(ex - cx) * 0.97; // a hair inside: the baked edge holds a thin ring of table
+         const int D = std::max(4, (int)ceil(2.0 * R) + 2);
+         const double sc = 2.0 * R / (D - 2), sx0 = src.e.value("x", 0), sy0 = src.y0;
+         Img out { src.e, 0, D, D, std::vector<uint8_t>((size_t)D * D * 4, 0) };
+         for (int v = 0; v < D; v++)
+            for (int u = 0; u < D; u++)
+            {
+               const double du = (u + 0.5 - D * 0.5) * sc, dv = (v + 0.5 - D * 0.5) * sc;
+               // bilinear sample of the baked ball (clamped to its image)
+               const double fx = std::clamp(cx + du - sx0 - 0.5, 0.0, (double)src.w - 1.001), fy = std::clamp(cy + dv - sy0 - 0.5, 0.0, (double)src.h - 1.001);
+               const int ix = (int)fx, iy = (int)fy;
+               const double ax = fx - ix, ay = fy - iy;
+               uint8_t* const o = &out.px[((size_t)v * D + u) * 4];
+               for (int k = 0; k < 3; k++)
+               {
+                  auto at = [&src, k](int x, int y) { return (double)src.px[((size_t)y * src.w + x) * 4 + k]; };
+                  const int x1 = std::min(ix + 1, src.w - 1), y1 = std::min(iy + 1, src.h - 1);
+                  o[k] = (uint8_t)std::lround((at(ix, iy) * (1 - ax) + at(x1, iy) * ax) * (1 - ay) + (at(ix, y1) * (1 - ax) + at(x1, y1) * ax) * ay);
+               }
+               const double d = sqrt(du * du + dv * dv);
+               o[3] = (uint8_t)std::lround(std::clamp(R - d + 0.5, 0.0, 1.0) * 255.0);
+            }
+         out.e["w"] = D;
+         out.e["h"] = D;
+         out.e["x"] = (int)std::lround(cx - D * 0.5);
+         out.y0 = (int)std::lround(cy - D * 0.5);
+         imgs.erase(std::remove_if(imgs.begin(), imgs.end(), [](const Img& im) { return im.e.value("tipo", ""s) == "palla"; }), imgs.end());
+         imgs.push_back(std::move(out));
+         PLOGI << "Export2D: one clean ball image (" << D << " px, from the one baked at " << bx << ", " << by << ")";
       }
    }
 

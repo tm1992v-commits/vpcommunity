@@ -14,12 +14,15 @@
 #include "parts/light.h"
 #include "physics/hitflipper.h"
 #include "parts/pintable.h"
+#include "parts/plunger.h"
 #include "renderer/RenderDevice.h"
 #include "renderer/Renderer.h"
 #include "renderer/RenderView.h"
 #include "renderer/Texture.h"
 
+#include <atomic>
 #include <chrono>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <nlohmann/json.hpp>
@@ -62,6 +65,69 @@ static float NextDepth() { return s_order -= 1.f; }
 static vector<float> s_dist;                  // distanza.bin: distance of each baked pixel from the camera (rows from the top)
 static std::shared_ptr<BaseTexture> s_fondoCpu; // fondo.png as RGBA8, for the patch colors
 static float s_cam[3] = { 0.f, 0.f, 0.f }, s_invVP[16] = {}, s_zNear = -1.f;
+static double s_vp[16] = {}; // camera of the baking (view * projection): balls are placed with it, so they always match the baked images
+static bool s_haveVP = false;
+
+static bool Invert4(const double* m, double* inv)
+{
+   double a[4][8];
+   for (int i = 0; i < 4; i++)
+      for (int j = 0; j < 8; j++)
+         a[i][j] = j < 4 ? m[i * 4 + j] : (j - 4 == i ? 1.0 : 0.0);
+   for (int c = 0; c < 4; c++)
+   {
+      int piv = c;
+      for (int r = c + 1; r < 4; r++)
+         if (fabs(a[r][c]) > fabs(a[piv][c]))
+            piv = r;
+      if (fabs(a[piv][c]) < 1e-12)
+         return false;
+      std::swap(a[c], a[piv]);
+      const double d = a[c][c];
+      for (double& v : a[c])
+         v /= d;
+      for (int r = 0; r < 4; r++)
+         if (r != c)
+         {
+            const double f = a[r][c];
+            for (int j = 0; j < 8; j++)
+               a[r][j] -= f * a[c][j];
+         }
+   }
+   for (int i = 0; i < 4; i++)
+      for (int j = 0; j < 4; j++)
+         inv[i * 4 + j] = a[i][j + 4];
+   return true;
+}
+
+// Ball center and horizontal radius on screen (clip space), with the baking camera when known (else the live one)
+static void ProjectBall(const ModelViewProj& mvp, const vec3& p, float r, float& cx, float& cy, float& rx)
+{
+   if (s_haveVP)
+   {
+      auto proj = [](double x, double y, double z, double& ox, double& oy)
+      {
+         double q[4];
+         for (int k = 0; k < 4; k++)
+            q[k] = x * s_vp[k] + y * s_vp[4 + k] + z * s_vp[8 + k] + s_vp[12 + k];
+         ox = q[0] / q[3];
+         oy = q[1] / q[3];
+      };
+      double x, y, ex, ey;
+      proj(p.x, p.y, p.z, x, y);
+      proj(p.x + r, p.y, p.z, ex, ey);
+      cx = (float)x;
+      cy = (float)y;
+      rx = (float)fabs(ex - x);
+      return;
+   }
+   Vertex3Ds c(p.x, p.y, p.z), e(p.x + r, p.y, p.z);
+   mvp.GetModelViewProj(0).MultiplyVector(c);
+   mvp.GetModelViewProj(0).MultiplyVector(e);
+   cx = c.x;
+   cy = c.y;
+   rx = fabsf(e.x - c.x);
+}
 static constexpr int PATCH = 128;
 struct Cover
 {
@@ -111,6 +177,10 @@ bool IsReady(PinTable* table)
                for (int k = 0; k < 16; k++)
                   s_invVP[k] = j["inv_vp"][k].get<float>();
                s_zNear = j.value("z_vicino", -1.f);
+               double inv[16];
+               for (int k = 0; k < 16; k++)
+                  inv[k] = j["inv_vp"][k].get<double>();
+               s_haveVP = Invert4(inv, s_vp);
                const int w = j.value("larghezza", 0), h = j.value("altezza", 0);
                s_dist.resize((size_t)w * h);
                std::ifstream df(folder / "distanza.bin", std::ios::binary);
@@ -209,12 +279,11 @@ static void DrawBall(RenderDevice* rd, const ModelViewProj& mvp, Ball* ball)
 {
    const vec3& p = ball->GetPosition();
    const float r = ball->GetRadius();
-   Vertex3Ds c(p.x, p.y, p.z), e(p.x + r, p.y, p.z);
-   mvp.GetModelViewProj(0).MultiplyVector(c);
-   mvp.GetModelViewProj(0).MultiplyVector(e);
-   const float rx = fabsf(e.x - c.x);
+   Vertex3Ds c;
+   float rx;
+   ProjectBall(mvp, p, r, c.x, c.y, rx);
    const RenderTarget* const out = g_pplayer->m_renderer->GetPrimaryView()->GetOutput();
-   const float ry = rx * (float)out->GetWidth() / (float)out->GetHeight();
+   const float ry = s_haveVP ? rx * s_bakedW / s_bakedH : rx * (float)out->GetWidth() / (float)out->GetHeight();
    // Baked VPX ball (metal and reflections) closest to the current position, stretched to the current projected size
    static const bool plain = std::getenv("PLAY2D_PALLA_SEMPLICE") != nullptr; // test: our plain steel ball only
    for (const SpritePart& sp : s_parts)
@@ -238,12 +307,12 @@ static void DrawBallCover(RenderDevice* rd, const ModelViewProj& mvp, Ball* ball
    const int W = (int)s_bakedW, H = (int)s_bakedH;
    const vec3& p = ball->GetPosition();
    const float r = ball->GetRadius();
-   Vertex3Ds c(p.x, p.y, p.z), e(p.x + r, p.y, p.z);
-   mvp.GetModelViewProj(0).MultiplyVector(c);
-   mvp.GetModelViewProj(0).MultiplyVector(e);
-   const float rx = fabsf(e.x - c.x) * 1.35f; // margin: perspective silhouette, soft edge and grown cover
+   Vertex3Ds c;
+   float rx;
+   ProjectBall(mvp, p, r, c.x, c.y, rx);
+   rx *= 1.35f; // margin: perspective silhouette, soft edge and grown cover
    const RenderTarget* const out = g_pplayer->m_renderer->GetPrimaryView()->GetOutput();
-   const float ry = rx * (float)out->GetWidth() / (float)out->GetHeight();
+   const float ry = s_haveVP ? rx * s_bakedW / s_bakedH : rx * (float)out->GetWidth() / (float)out->GetHeight();
    const int x0 = std::max(0, (int)floorf((c.x - rx + 1.f) * 0.5f * (float)W)), x1 = std::min(W, (int)ceilf((c.x + rx + 1.f) * 0.5f * (float)W));
    const int y0 = std::max(0, (int)floorf((1.f - (c.y + ry)) * 0.5f * (float)H)), y1 = std::min(H, (int)ceilf((1.f - (c.y - ry)) * 0.5f * (float)H));
    const int w = std::min(x1 - x0, PATCH), h = std::min(y1 - y0, PATCH);
@@ -378,13 +447,32 @@ static void DrawFPS(RenderDevice* rd, const RenderTarget* out)
 }
 
 // Baked moving parts: the frame closest to the current physical state of each part
-static void DrawParts(RenderDevice* rd)
+// Flipper on a raised level (its playfield surface) above a ball passing under it, close to it on the table
+static bool FlipperAboveBall(Flipper* flipper)
+{
+   const float base = g_pplayer->m_ptable->GetSurfaceHeight(flipper->m_d.m_szSurface, flipper->m_d.m_Center.x, flipper->m_d.m_Center.y);
+   if (base < 10.f)
+      return false; // flipper on the main playfield: balls are never under it
+   for (Ball* ball : g_pplayer->m_vball)
+   {
+      const vec3& p = ball->GetPosition();
+      const float dx = p.x - flipper->m_d.m_Center.x, dy = p.y - flipper->m_d.m_Center.y;
+      if (ball->m_d.m_visible && p.z + ball->GetRadius() < base + 1.f && dx * dx + dy * dy < 400.f * 400.f)
+         return true;
+   }
+   return false;
+}
+
+// overBalls: second pass after the balls, only the flippers of a raised level with a ball passing under them
+static void DrawParts(RenderDevice* rd, bool overBalls = false)
 {
    for (const SpritePart& sp : s_parts)
    {
       float value;
       if (sp.kind == "riposo" || sp.kind == "palla")
          continue; // drawn by DrawRestLayer / DrawBall
+      if (overBalls && (sp.kind != "flipper" || !FlipperAboveBall(static_cast<Flipper*>(sp.part))))
+         continue;
       if (sp.kind == "flipper")
       {
          Flipper* const flipper = static_cast<Flipper*>(sp.part);
@@ -541,15 +629,84 @@ void TestGrid()
 {
    static vector<std::pair<Ball*, Vertex3Ds>> s_test;
    static bool s_testDone = false;
+   if (!g_pplayer)
+      return;
+   // PLAY2D_LANCIO=speed: a ball shot up from the plunger at start; PLAY2D_REGISTRA=file: every ball position (x y z) of each frame
+   if (const char* const rec = std::getenv("PLAY2D_REGISTRA"))
+   {
+      static std::ofstream s_rec(rec, std::ios::trunc);
+      static int s_frame = 0;
+      static bool s_launched = false;
+      s_frame++;
+      if (const char* const v = std::getenv("PLAY2D_LANCIO"); v && !s_launched && s_frame > 120)
+      {
+         s_launched = true;
+         for (IEditable* part : g_pplayer->m_ptable->GetParts())
+            if (part->GetItemType() == eItemPlunger)
+            {
+               const Plunger* const pl = static_cast<Plunger*>(part);
+               const float z = g_pplayer->m_ptable->GetSurfaceHeight(pl->m_d.m_szSurface, pl->m_d.m_v.x, pl->m_d.m_v.y) + 25.f;
+               g_pplayer->CreateBall(pl->m_d.m_v.x, pl->m_d.m_v.y - pl->m_d.m_stroke - 30.f, z, 0.f, -(float)atof(v), 0.f, 25.f, 1.f);
+               break;
+            }
+      }
+      for (Ball* b : g_pplayer->m_vball)
+         s_rec << s_frame << ' ' << (size_t)b << ' ' << b->GetPosition().x << ' ' << b->GetPosition().y << ' ' << b->GetPosition().z << '\n';
+      s_rec.flush();
+   }
+   // PLAY2D_RIPRODUCI=file (x y z per line) + PLAY2D_CATTURE=folder: one ball held at each position in turn, a screenshot
+   // of each (same images in 3D and in 2D, to compare a recorded launch frame by frame); the app closes at the end
+   if (const char* const rep = std::getenv("PLAY2D_RIPRODUCI"))
+   {
+      static vector<Vertex3Ds> s_pos;
+      static Ball* s_ball = nullptr;
+      static size_t s_k = 0;
+      static int s_settle = 0;
+      static std::atomic<bool> s_busy { false };
+      if (s_pos.empty())
+      {
+         std::ifstream f(rep);
+         float x, y, z;
+         while (f >> x >> y >> z)
+            s_pos.emplace_back(x, y, z);
+      }
+      if (++s_settle < 180 || s_pos.empty())
+         return;
+      if (!s_ball)
+         s_ball = g_pplayer->CreateBall(s_pos[0].x, s_pos[0].y, s_pos[0].z, 0.f, 0.f, 0.f, 25.f, 1.f);
+      s_ball->SetPosition(s_pos[std::min(s_k, s_pos.size() - 1)]);
+      s_ball->SetVelocity(vec3(0.f, 0.f, 0.f));
+      if (s_busy)
+         return;
+      if (s_k >= s_pos.size())
+      {
+         g_pplayer->SetCloseState(Player::CS_CLOSE_APP);
+         return;
+      }
+      char name[32];
+      snprintf(name, sizeof(name), "f%03d.png", (int)s_k);
+      s_busy = true;
+      g_pplayer->m_renderer->m_renderDevice->CaptureScreenshot({ g_pplayer->m_playfieldWnd }, { std::filesystem::path(std::getenv("PLAY2D_CATTURE")) / name },
+         [](bool) { s_k++; s_busy = false; }, 4);
+      return;
+   }
    const char* const mode = std::getenv("PLAY2D_PROVA_GRIGLIA");
-   if (!mode || !g_pplayer)
+   if (!mode)
       return;
    if (!s_testDone)
    {
       s_testDone = true;
       const PinTable* const t = g_pplayer->m_ptable;
       vector<float> ys, xs;
-      if (string(mode) == "alto")
+      if (string(mode).rfind("punti:", 0) == 0)
+      {
+         // Balls held at the positions listed in a file (x y z per line), e.g. taken from a recorded launch
+         std::ifstream f(string(mode).substr(6));
+         float x, y, z;
+         while (f >> x >> y >> z)
+            s_test.push_back({ g_pplayer->CreateBall(x, y, z, 0.f, 0.f, 0.f, 25.f, 1.f), Vertex3Ds(x, y, z) });
+      }
+      else if (string(mode) == "alto")
       {
          for (float f = 0.04f; f < 0.40f; f += 0.045f)
             ys.push_back(f);
@@ -611,6 +768,18 @@ void Render(RenderView* view, bool runGameLogic)
             DrawBall(rd, mvp, ball);
             DrawBallCover(rd, mvp, ball, n++);
          }
+      DrawParts(rd, true); // flippers of a raised level cover the ball passing under them
+      static int s_camLog = 0;
+      if (s_haveVP && !g_pplayer->m_vball.empty() && (s_camLog++ % 600) == 0)
+      {
+         // How far the live camera puts the ball from the baking camera (pixels of the baked images)
+         const vec3& bp = g_pplayer->m_vball[0]->GetPosition();
+         Vertex3Ds live(bp.x, bp.y, bp.z);
+         mvp.GetModelViewProj(0).MultiplyVector(live);
+         float bx, by, brx;
+         ProjectBall(mvp, bp, g_pplayer->m_vball[0]->GetRadius(), bx, by, brx);
+         PLOGI << "Play2D: live camera vs baking camera, ball off by " << (live.x - bx) * 0.5f * s_bakedW << ", " << (live.y - by) * 0.5f * s_bakedH << " px";
+      }
       DrawLights(rd);
    }
    else
