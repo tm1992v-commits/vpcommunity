@@ -81,6 +81,10 @@ base). Build it yourself: [BUILD.md](BUILD.md).
    for 2D pinball games: one day, import a baked VPX table into it, and rebuild there what cannot be transferred.
    *This is only an idea today; no code exists for it.*
 
+5. **Back to official VPX.** Our biggest hope is that the VPX developers, or anyone in the community, find
+   something useful here and bring it into official Visual Pinball X, improved and tested in their own way. Take
+   the code, the ideas, or just the measurements: that is why it is public.
+
 ## Why we could not finish everything
 
 We are not a team of professional developers. VPX is a large and old code base with many dependencies; every

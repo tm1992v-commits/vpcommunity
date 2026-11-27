@@ -48,4 +48,5 @@ These do not need to understand the whole project:
 - LiveEdit itself is declared a preview (unstable) by the VPX authors.
 - When a saved table is opened in the old Win32 editor, parts shown by our first-open fix stay visible there too.
 - Contributions made entirely by AI are not accepted upstream by VPX (see [CONTRIBUTING_VPX.md](CONTRIBUTING_VPX.md)):
-  this fork was written with AI help, so it cannot simply be merged into VPX as it is.
+  this fork was written with AI help, so to reach official VPX a developer has to review, test and adapt it following
+  their rules. We hope someone will!
