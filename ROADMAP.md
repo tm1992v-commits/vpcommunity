@@ -43,6 +43,8 @@ These do not need to understand the whole project:
 
 ## Known problems
 - Parts hidden at start and shown later by the script, or primitives moved by the script alone, are not baked.
+- Play2D does not match 3D exactly on the VPX example table: some lights are stronger, some small inserts are
+  missing, the ball is smaller and darker, no reflections (picture in the README).
 - A rare stall was seen once in Play2D on the phone and is not understood yet.
 - Above ~2.5 m of eye height VPX shows the sky: the fit step limits it to 150 cm.
 - LiveEdit itself is declared a preview (unstable) by the VPX authors.

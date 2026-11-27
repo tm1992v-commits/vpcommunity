@@ -27,7 +27,7 @@ Anthropic)**. Some things work, some are half done, some are only ideas. Doing a
 decided to publish the work instead of keeping it on one computer. **We are looking for people who want to help, even
 with a small piece.** See [What we are looking for](#what-we-are-looking-for).
 
-### Who is behind it, and why we publish a ready-to-run build
+### Who is behind it
 
 The person behind VPCommunity is a pinball fan and independent creator, not a professional C++ developer. The idea is
 to **combine AI with real knowledge of pinball and of what the community needs**, and turn that into free tools that
@@ -40,16 +40,63 @@ exists** is a positive thing, when it is done openly, by people who know the sub
 result. I don't know what others think, and I am happy to discuss it.
 *— TheMelooh*
 
-That is also why the [Releases](../../releases) contain a **ready-to-run Linux x86_64 build of this fork**, compiled
-by us. Official VPX already publishes Linux builds of its own versions, but the Export 2D / Play2D tools and the
-LiveEdit changes of this fork did not exist anywhere as a program: only as source code. Building VPX takes hours and
-many dependencies, and most players and table authors will never do it. With the build, anyone can try the 2D
-export in a few minutes, tell us what breaks, and decide whether the idea is worth improving.
+## What the changes do, in pictures
+
+All pictures below come from the **example table that ships with VPX** (`assets/exampleTable.vpz`), baked and
+played with this fork on a Linux PC. No other table was used.
+
+### 1. Export 2D: the table is "baked" once on a PC
+
+VPX opens the table, renders it from the chosen point of view, and saves it as images instead of drawing it in 3D
+every frame. First the **static background**: everything that never moves, with lights off, plus a depth map (how far
+each pixel is from the eye), used later to hide the ball behind ramps and posts.
+
+<p align="center"><img src="docs/vpcommunity/baked_background.jpg" width="300" alt="Baked static background of the VPX example table"></p>
+
+Then **every part that moves or lights up** gets its own small images: flippers at 24 angles, each light alone,
+spinners and gates per angle, bumper rings, drop and hit targets up and down, the plunger, the ball. They are packed
+in one sheet (an "atlas"). Below, a piece of the atlas of the example table:
+
+<p align="center"><img src="docs/vpcommunity/baked_parts.jpg" width="700" alt="Part of the atlas: flippers at many angles, targets, bumper caps, gates"></p>
+
+The bake is split into steps (background, flippers, lights, moving parts, ball) with a register, so after a change
+only the step that is out of date is redone. A final check refuses to export an incomplete table. On our PC the whole
+example table bakes in **under a minute** (175 images of 53 parts).
+
+### 2. Play2D: the small device only draws images
+
+With `Play2DMode = 2`, VPX does **not** draw the 3D table any more: it draws the baked background, then puts on top
+the image of each flipper at its current angle, each light at its current intensity, each moving part in its current
+state, and the ball, hidden where the depth map says something is in front of it. **Physics, rules and table script
+are still normal VPX**: only the drawing changes. Score and flashers are still drawn live.
+
+Same table, same ball position: **left, normal VPX 3D; right, Play2D**.
+
+<p align="center"><img src="docs/vpcommunity/compare_3d_2d.jpg" width="600" alt="Left: VPX 3D. Right: the same table in Play2D"></p>
+
+The pictures are **not identical**, and we show them as they are: in Play2D some lights are stronger, some small
+inserts are missing (the red ones on the sides and between the top lanes), the ball looks smaller and darker, and
+reflections are gone. These are known problems (see [ROADMAP.md](ROADMAP.md)), and good places to help.
+The gain is speed: on a budget phone a modern table went from **about 4.5 FPS in 3D to about 60 FPS in Play2D**.
+
+### 3. In the LiveEdit editor: an "Export 2D" menu
+
+The LiveEdit editor (the cross-platform editor inside VPX) gets an **Export 2D** menu: run each bake step or all of
+them, check and export, while the editor stays open (the bake runs in a separate VPX process). The **Screen &
+Framing** panel chooses the target device and resolution, a band at the top for the backglass, zoom, position,
+stretch, eye height and inclination, and the colors, with a live sample, and saves them as preferences.
+
+### 4. Smaller fixes
+
+- **Existing tables are visible in LiveEdit**: parts that the old Windows editor hides are shown when a table is
+  opened, and the view is framed on the table (upstream 10.9.0 LiveEdit has the same behaviour).
+- **Backglass on one screen**: a band at the top of the window for the score/backglass, with the table drawn below.
+- **Cabinet "Fit Whole Table"** framing mode, and a higher allowed eye position (up to 1.5 m) for flatter views.
 
 ## What is in this fork (real status)
 
 Base: VPX **10.9.0**, upstream commit [`5779a6f`](https://github.com/vpinball/vpinball/commit/5779a6f216b9ba3ed7bb87b04d7b17aa36e68544)
-(23 Nov 2026). Our changes: 35 commits, about 5,300 added lines (code and documents).
+(23 Nov 2026). Our changes: 36 commits, about 5,400 added lines (code and documents).
 
 | Feature | Where | Status |
 |---|---|---|
@@ -67,15 +114,19 @@ Base: VPX **10.9.0**, upstream commit [`5779a6f`](https://github.com/vpinball/vp
 (standalone). What we add is the 2D export/player and a few LiveEdit fixes. We only built and tested on **one Linux
 PC** (Linux Mint 22.3, x86_64) and on **one Android phone**.
 
-## Download
+## How to get it
 
-- **Linux x86_64 build**: see [Releases](../../releases). It is a portable folder: extract and run.
-- **Source**: this repository, branch `vpcommunity` (the `master` branch is the unchanged upstream).
+**There is no ready-to-run download of this fork: only the source code.** Build it with [BUILD.md](BUILD.md) (it
+takes a while: VPX downloads and builds its external libraries the first time). The branch with our changes is
+`vpcommunity`; `master` is the unchanged upstream.
 
-## Quick start (Linux)
+If you only want official VPX (without our changes), use the builds of the official project.
+
+## Quick start (Linux, after building)
+
+From the build folder (see step 5 of [BUILD.md](BUILD.md)):
 
 ```bash
-tar -xzf VPCommunity-*-linux-x64.tar.gz && cd VPCommunity-*-linux-x64
 ./editor.sh my_table.vpx          # LiveEdit editor with the "Export 2D" menu
 ./export_2d.sh my_table.vpx work  # or bake from the command line (all steps)
 STEP=esporta ./export_2d.sh my_table.vpx work   # check and write my_table_2d/ next to the table
@@ -86,8 +137,7 @@ In the editor: **Export 2D → Screen & Framing...** to choose the device and th
 **Bake all steps** and **Check & Export 2D**. The result is a folder `<table>_2d` next to the `.vpx`: copy both to the
 small device and run VPX with `Play2DMode = 2`.
 
-Requirements of the binary: a 64-bit Linux with OpenGL/Vulkan drivers (tested only on Linux Mint 22.3 / Ubuntu 24.04
-base). Build it yourself: [BUILD.md](BUILD.md).
+Tested only on Linux Mint 22.3 (Ubuntu 24.04 base), x86_64, with OpenGL/Vulkan drivers.
 
 ## Our vision
 

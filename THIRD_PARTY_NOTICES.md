@@ -10,6 +10,8 @@ later; all other files stay under the older VPX ("MAME-like") license, which all
 Copyright (C) 2026 TheMelooh and VPCommunity contributors, **GPL-3.0-or-later**. Developed with the help of AI
 (Claude, by Anthropic). VPCommunity added **no new third-party code, library or asset**: everything below comes from
 upstream VPX.
+The pictures in `docs/vpcommunity/` are renders of the VPX example table (`assets/exampleTable.vpz`) made with this
+fork: they follow the license of that table, which is part of VPX.
 
 ## Libraries built by `external.sh` and shipped in the Linux release
 The release folder contains the same shared libraries as an official VPX Linux build. Licenses as declared in

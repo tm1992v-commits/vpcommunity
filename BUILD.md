@@ -65,7 +65,7 @@ cd build && ./vpx-test --test-case-exclude="*[render]*"
 
 These are the upstream VPX tests. There are **no automated tests for Export 2D / Play2D yet** (a good first task).
 
-### 7. Package like the release
+### 7. Package as a portable folder (optional)
 
 ```bash
 cd build

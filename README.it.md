@@ -18,7 +18,7 @@ Anthropic)**. Alcune cose funzionano, altre sono a metà, altre sono solo idee. 
 questo lo pubblichiamo e **cerchiamo persone che vogliano contribuire, anche con una piccola parte**. Il progetto non è
 abbandonato: ha bisogno di una comunità per crescere.
 
-### Chi c'è dietro, e perché pubblichiamo una versione pronta
+### Chi c'è dietro
 Dietro VPCommunity c'è un appassionato di flipper e creator indipendente, non uno sviluppatore C++ di professione.
 L'idea è **unire l'intelligenza artificiale alla conoscenza vera dei flipper e di ciò che serve alla community**, per
 fare strumenti gratuiti e utili. Gran parte del codice l'ha scritta l'AI; le idee, le scelte, le prove su tavoli e
@@ -29,11 +29,26 @@ penso diversamente e voglio che si veda: usare l'AI per **colmare ciò che manca
 cosa positiva, se lo si fa apertamente, conoscendo l'argomento e prendendosi la responsabilità del risultato. Non so
 come la pensino gli altri, e sono contento di parlarne. *— TheMelooh*
 
-Per questo nelle [Releases](../../releases) c'è una **versione Linux x86_64 pronta da usare, compilata da noi**. VPX
-ufficiale pubblica già le sue versioni per Linux, ma gli strumenti Export 2D / Play2D e le modifiche a LiveEdit di
-questo fork esistevano solo come codice sorgente. Compilare VPX richiede ore e molte librerie, e la maggior parte dei
-giocatori e degli autori di tavoli non lo farà mai: con la versione pronta chiunque può provare l'export 2D in pochi
-minuti e dirci cosa non va.
+## Cosa fanno le modifiche (con immagini)
+Le immagini sono nel [README inglese](README.md#what-the-changes-do-in-pictures), tutte fatte con il **tavolo di
+esempio che c'è dentro VPX**.
+
+1. **Export 2D:** VPX apre il tavolo una volta sul PC e lo salva come immagini: un fondo fisso con tutto ciò che non si
+   muove (più una mappa della profondità, per nascondere la palla dietro rampe e paletti) e immagini piccole di ogni
+   pezzo che si muove o si accende: palette in 24 posizioni, ogni luce da sola, spinner e cancelletti, anelli dei
+   bumper, bersagli, lanciapalla, palla. Il tavolo di esempio si «cuoce» in meno di un minuto (175 immagini di 53 pezzi).
+2. **Play2D:** il dispositivo piccolo non disegna più il tavolo in 3D, ma mette una sopra l'altra le immagini già
+   pronte. **Fisica, regole e script restano quelli veri di VPX.** Su un telefono economico un tavolo moderno passa da
+   circa 4,5 FPS in 3D a circa 60 FPS. Il risultato non è identico al 3D (alcune luci più forti, qualche inserto
+   mancante, palla più piccola e scura, niente riflessi): sono problemi noti, scritti nella ROADMAP.
+3. **Editor LiveEdit:** un menu **Export 2D** (ogni passo, tutti i passi, controllo ed esportazione) e il pannello
+   **Screen & Framing** per scegliere dispositivo, inquadratura, spazio per il tabellone e colori.
+4. **Correzioni piccole:** i tavoli esistenti si vedono subito in LiveEdit, tabellone in alto su un solo schermo,
+   inquadratura «tavolo intero» per i cabinet.
+
+## Come averlo
+**Di questo fork c'è solo il codice sorgente, nessuna versione pronta da scaricare.** Si compila seguendo
+[BUILD.md](BUILD.md). Chi vuole solo VPX ufficiale, senza le nostre modifiche, usa le versioni del progetto ufficiale.
 
 ## Cosa c'è (stato reale)
 - **Export 2D** e **Play2D**: funzionano sui nostri tavoli di prova su un PC Linux (Linux Mint 22.3, x86_64);
