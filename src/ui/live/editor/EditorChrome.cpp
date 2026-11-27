@@ -300,7 +300,7 @@ static bool AreaControls(const char* id, Area& a, const char* showLabel, float b
 // Drawing of the screen: band, backglass, score display and the area the table is fitted in (with zoom and move)
 static void DrawLayout(const ScreenSetup& ss)
 {
-   const float boxH = 300.f * ImGui::GetIO().FontGlobalScale;
+   const float boxH = 240.f * ImGui::GetIO().FontGlobalScale;
    const float boxW = boxH * (float)ss.width / (float)ss.height;
    const ImVec2 p0 = ImGui::GetCursorScreenPos();
    const float x0 = p0.x + std::max(0.f, (ImGui::GetContentRegionAvail().x - boxW) * 0.5f), y0 = p0.y;
@@ -333,9 +333,20 @@ static void DrawLayout(const ScreenSetup& ss)
 
 static void RenderScreenPanel(PinTable* table)
 {
+   static const bool openAtStart = [] { s_showScreen = std::getenv("VPX_EXPORT2D_PANNELLO") != nullptr; return true; }(); // test: panel open at start
+   (void)openAtStart;
    if (!s_showScreen)
       return;
-   ImGui::SetNextWindowSize(ImVec2(470.f, 820.f), ImGuiCond_FirstUseEver);
+   // Opened at the center of the window, in front of the editor panes
+   static bool wasShown = false;
+   if (!wasShown)
+   {
+      const ImGuiViewport* const vp = ImGui::GetMainViewport();
+      ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x * 0.5f, vp->WorkPos.y + vp->WorkSize.y * 0.5f), ImGuiCond_FirstUseEver, ImVec2(0.5f, 0.5f));
+      ImGui::SetNextWindowFocus();
+   }
+   wasShown = s_showScreen;
+   ImGui::SetNextWindowSize(ImVec2(560.f, std::min(980.f, ImGui::GetMainViewport()->WorkSize.y - 40.f)), ImGuiCond_FirstUseEver);
    if (!ImGui::Begin("Screen and Framing (2D export)", &s_showScreen))
    {
       ImGui::End();
@@ -369,7 +380,7 @@ static void RenderScreenPanel(PinTable* table)
          ss.moveY = clamp(j.value("sposta_y", 0.f), -0.5f, 0.5f);
          ss.viewerZ = clamp(j.value("altezza_occhio", ss.viewerZ), 30.f, 150.f);
          // Backglass: the whole band, or top center over the table when the table takes the whole height
-         if (ss.band > 0.f)
+         if (ss.band >= 0.06f) // a band big enough for it
             ss.backglass = { ss.backglass.on, 0.f, 0.f, 1.f, ss.band };
          else
             ss.backglass = { ss.backglass.on, 0.3f, 0.f, 0.4f, 0.13f };
