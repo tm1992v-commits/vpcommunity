@@ -50,6 +50,8 @@ class HitTarget :
    public IPerPropertyBrowsing // Ability to fill in dropdown in property browser
 {
 public:
+   float GetAnimOffset() const { return m_moveAnimationOffset; } // Export2D/Play2D: drop or hit movement
+   void SetAnimOffsetForExport2D(float v) { m_moveAnimationOffset = v; m_moveAnimation = false; }
 #ifdef VPX_MANUAL_SCRIPT_DISPATCH
    STDMETHOD(GetIDsOfNames)(REFIID /*riid*/, LPOLESTR* rgszNames, UINT cNames, LCID lcid,DISPID* rgDispId);
    STDMETHOD(Invoke)(DISPID dispIdMember, REFIID /*riid*/, LCID lcid, WORD wFlags, DISPPARAMS* pDispParams, VARIANT* pVarResult, EXCEPINFO* pExcepInfo, UINT* puArgErr);

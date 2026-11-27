@@ -126,6 +126,7 @@ class Plunger :
    public IPerPropertyBrowsing // Ability to fill in dropdown in property browser
 {
 public:
+   HitPlunger *GetHitPlunger() const { return m_phitplunger; } // Export2D/Play2D: plunger position
 #ifdef VPX_MANUAL_SCRIPT_DISPATCH
    STDMETHOD(GetIDsOfNames)(REFIID /*riid*/, LPOLESTR* rgszNames, UINT cNames, LCID lcid,DISPID* rgDispId);
    STDMETHOD(Invoke)(DISPID dispIdMember, REFIID /*riid*/, LCID lcid, WORD wFlags, DISPPARAMS* pDispParams, VARIANT* pVarResult, EXCEPINFO* pExcepInfo, UINT* puArgErr);

@@ -13,6 +13,10 @@
 #include "physics/collideex.h"
 #include "parts/light.h"
 #include "parts/primitive.h"
+#include "physics/hitplunger.h"
+#include "parts/plunger.h"
+#include "parts/hittarget.h"
+#include "parts/bumper.h"
 #include "physics/hitflipper.h"
 #include "math/ModelViewProj.h"
 #include "renderer/RenderDevice.h"
@@ -45,7 +49,9 @@ static string s_passo = "tutti"s;
 static const char* const PASSI[] = { "fondo", "palette", "luci", "pezzi", "palla" };
 static bool Passo(const string& p) { return s_passo == p || (s_passo == "tutti" && p != "esporta"); }
 static bool IsMover(const string& kind) { return kind == "spinner" || kind == "cancello"; } // parts with a physical angle
-static string PassoDi(const string& kind) { return kind == "flipper" ? "palette"s : kind == "luce" ? "luci"s : (kind == "riposo" || IsMover(kind)) ? "pezzi"s : "palla"s; }
+// Parts drawn by state (one number in VPX): bumper ring drop, target drop or hit movement, plunger position
+static bool IsState(const string& kind) { return kind == "bumper" || kind == "bersaglio" || kind == "lanciatore"; }
+static string PassoDi(const string& kind) { return kind == "flipper" ? "palette"s : kind == "luce" ? "luci"s : (kind == "riposo" || IsMover(kind) || IsState(kind)) ? "pezzi"s : "palla"s; }
 
 #if defined(ENABLE_BGFX)
 static std::mutex s_mutex;
@@ -298,6 +304,30 @@ static std::vector<SpriteGroup> s_groups;
 static std::vector<Primitive*> s_primitives;
 static std::map<IEditable*, std::pair<float, float>> s_flipperAngles; // original start / end angles
 static std::map<IEditable*, float> s_moverRest; // spinners and gates: angle at rest (held there while baking the others)
+static std::map<IEditable*, float> s_stateRest; // bumpers, targets, plunger: state at rest (held there while baking the others)
+
+static void SetPartState(IEditable* part, float v)
+{
+   switch (part->GetItemType())
+   {
+   case eItemBumper:
+      if (BumperHitCircle* const hc = static_cast<Bumper*>(part)->GetHitCircle())
+      {
+         hc->m_bumperanim_ringAnimOffset = v;
+         hc->m_bumperanim_hitEvent = false;
+      }
+      break;
+   case eItemHitTarget: static_cast<HitTarget*>(part)->SetAnimOffsetForExport2D(v); break;
+   case eItemPlunger:
+      if (HitPlunger* const hp = static_cast<Plunger*>(part)->GetHitPlunger())
+      {
+         hp->m_plungerMover.m_pos = v;
+         hp->m_plungerMover.m_speed = 0.f;
+      }
+      break;
+   default: break;
+   }
+}
 static int s_stepsSpinner = 24, s_stepsGate = 12;
 static std::vector<Light*> s_lights;
 static std::vector<Vertex3Ds> s_ballPos; // ball baking positions (playfield)
@@ -479,6 +509,52 @@ static void BuildJobs()
          for (int k = 0; k < steps; k++)
             s_jobs.push_back({ part, part->GetName(), kind, k, a0 + (a1 - a0) * (float)k / (float)(steps - 1), g });
       }
+   // Bumpers (ring up and down), targets (drop down, hit movement) and the plunger (its travel): one image per state
+   s_stateRest.clear();
+   if (Passo("pezzi"))
+      for (IEditable* part : g_pplayer->m_ptable->GetParts())
+      {
+         string kind;
+         vector<float> values;
+         float rest = 0.f;
+         if (part->GetItemType() == eItemBumper)
+         {
+            const Bumper* const b = static_cast<Bumper*>(part);
+            if (!b->GetHitCircle())
+               continue;
+            const float limit = b->m_d.m_ringDropOffset + b->m_d.m_heightScale * 0.5f;
+            kind = "bumper";
+            values = { 0.f, -limit * 0.5f, -limit };
+         }
+         else if (part->GetItemType() == eItemHitTarget)
+         {
+            const HitTarget* const t = static_cast<HitTarget*>(part);
+            const int type = (int)t->m_d.m_targetType;
+            kind = "bersaglio";
+            if (type == DropTargetBeveled || type == DropTargetSimple || type == DropTargetFlatSimple)
+               values = { 0.f, -13.f, -26.f, -39.f, -HitTarget::DROP_TARGET_LIMIT };
+            else
+               values = { 0.f, 4.333f, 8.667f, 13.f };
+            rest = t->GetAnimOffset();
+         }
+         else if (part->GetItemType() == eItemPlunger)
+         {
+            const HitPlunger* const hp = static_cast<Plunger*>(part)->GetHitPlunger();
+            if (!hp)
+               continue;
+            kind = "lanciatore";
+            rest = hp->m_plungerMover.m_pos;
+            for (int k = 0; k < 9; k++)
+               values.push_back(hp->m_plungerMover.m_frameStart + (hp->m_plungerMover.m_frameEnd - hp->m_plungerMover.m_frameStart) * (float)k / 8.f);
+         }
+         else
+            continue;
+         s_stateRest[part] = rest;
+         const int g = (int)s_groups.size();
+         s_groups.push_back({ part, {}, {} });
+         for (size_t k = 0; k < values.size(); k++)
+            s_jobs.push_back({ part, part->GetName(), kind, (int)k, values[k], g });
+      }
    // All the other moving parts (bumpers, targets, toys, kickers...) at rest, in one layer (lights off)
    if (Passo("pezzi") && !g_pplayer->m_ptable->GetParts().empty())
    {
@@ -572,6 +648,8 @@ static void ApplyJobState(const SpriteJob& job)
          hg->m_gateMover.m_anglespeed = 0.f;
       }
    }
+   for (const auto& [part, rest] : s_stateRest)
+      SetPartState(part, part == job.part ? job.value : rest);
    for (Light* light : s_lights)
       light->m_export2DIntensity = job.kind == "palla" ? -1.f : (job.kind == "luce" && light == job.part) ? light->m_d.m_intensity * light->m_d.m_intensity_scale : 0.f;
    // Flipper image: the linked decorations are placed by the baking, interpolated between their 'down' and 'up' states
@@ -1147,6 +1225,7 @@ static bool BakeFinal()
       std::vector<uint8_t> px; // RGBA8
    };
    std::vector<Img> imgs;
+   std::vector<nlohmann::json> emptyStates;
    for (const char* const passo : { "palette", "luci", "pezzi", "palla" })
    {
       nlohmann::json list;
@@ -1163,6 +1242,11 @@ static bool BakeFinal()
       for (const auto& e : list["sprite"])
       {
          const int w = e.value("w", 0), h = e.value("h", 0);
+         if ((!w || !h) && IsState(e.value("tipo", ""s)))
+         {
+            emptyStates.push_back(e); // state with nothing to show (target dropped, ring hidden): an empty frame
+            continue;
+         }
          if (!w || !h)
             continue;
          if (e.value("tipo", ""s) == "riposo_prof")
@@ -1356,6 +1440,12 @@ static bool BakeFinal()
          order.push_back(key);
       frames[key].push_back(fr);
    }
+   for (const nlohmann::json& e : emptyStates)
+   {
+      const std::pair<string, string> key { e.value("nome", ""s), e.value("tipo", ""s) };
+      if (frames.count(key)) // parts never visible are left out
+         frames[key].push_back({ { "valore", e.value("valore", 0.f) }, { "x", 0 }, { "y", 0 }, { "w", 0 }, { "h", 0 }, { "u0", 0 }, { "v0", 0 }, { "u1", 0 }, { "v1", 0 } });
+   }
    nlohmann::json parti = nlohmann::json::array();
    for (const auto& key : order)
    {
@@ -1484,6 +1574,8 @@ void BeforeRender()
             const ItemTypeEnum t = part->GetItemType();
             if (t == eItemBall || t == eItemFlipper || t == eItemLight || t == eItemFlasher)
                continue;
+            if ((t == eItemBumper || t == eItemHitTarget || t == eItemPlunger) && s_stateRest.count(part))
+               continue; // drawn by state
             bool linked = false;
             for (size_t i = 0; i < s_primitives.size(); i++)
                if (s_primitives[i] == part && i < s_everMoved.size() && s_everMoved[i])
@@ -1496,6 +1588,8 @@ void BeforeRender()
          }
          PLOGI << "Export2D: rest layer with " << grp.drawn.size() << " parts";
       }
+      if (IsState(job.kind))
+         grp.drawn = { job.part };
       s_onlyPart = job.part;
       s_drawn = job.step < 0 ? std::vector<IEditable*> { job.part } : grp.drawn;
       ApplyJobState(job);

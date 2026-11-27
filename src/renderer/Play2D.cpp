@@ -14,6 +14,9 @@
 #include "parts/light.h"
 #include "physics/hitflipper.h"
 #include "parts/pintable.h"
+#include "physics/hitplunger.h"
+#include "parts/hittarget.h"
+#include "parts/bumper.h"
 #include "parts/plunger.h"
 #include "renderer/RenderDevice.h"
 #include "renderer/Renderer.h"
@@ -471,15 +474,98 @@ static bool FlipperAboveBall(Flipper* flipper)
    return false;
 }
 
-// overBalls: second pass after the balls, only the flippers of a raised level with a ball passing under them
-static void DrawParts(RenderDevice* rd, bool overBalls = false)
+static bool IsState(const string& kind) { return kind == "bumper" || kind == "bersaglio" || kind == "lanciatore"; }
+
+// Current state of a part drawn by state (bumper ring, target movement, plunger position)
+static float PartState(const SpritePart& sp)
+{
+   switch (sp.part->GetItemType())
+   {
+   case eItemBumper:
+   {
+      const BumperHitCircle* const hc = static_cast<Bumper*>(sp.part)->GetHitCircle();
+      return hc ? hc->m_bumperanim_ringAnimOffset : 0.f;
+   }
+   case eItemHitTarget: return static_cast<HitTarget*>(sp.part)->GetAnimOffset();
+   case eItemPlunger:
+   {
+      const HitPlunger* const hp = static_cast<Plunger*>(sp.part)->GetHitPlunger();
+      return hp ? hp->m_plungerMover.m_pos : 0.f;
+   }
+   default: return 0.f;
+   }
+}
+
+// A part drawn by state hides a ball that is behind it (farther from the eye) and overlaps it on screen: then it is
+// drawn after the balls (parts at rest used to be in the distance map; these move, so they are sorted against each ball)
+static bool StatePartOverBall(const SpritePart& sp, const ModelViewProj& mvp)
+{
+   Vertex3Ds a;
+   const PinTable* const t = g_pplayer->m_ptable;
+   switch (sp.part->GetItemType())
+   {
+   case eItemBumper:
+   {
+      const Bumper* const b = static_cast<Bumper*>(sp.part);
+      a = Vertex3Ds(b->m_d.m_vCenter.x, b->m_d.m_vCenter.y, t->GetSurfaceHeight(b->m_d.m_szSurface, b->m_d.m_vCenter.x, b->m_d.m_vCenter.y) + 25.f);
+      break;
+   }
+   case eItemHitTarget:
+   {
+      const HitTarget* const ht = static_cast<HitTarget*>(sp.part);
+      a = Vertex3Ds(ht->m_d.m_vPosition.x, ht->m_d.m_vPosition.y, ht->m_d.m_vPosition.z + 25.f);
+      break;
+   }
+   case eItemPlunger:
+   {
+      const Plunger* const pl = static_cast<Plunger*>(sp.part);
+      a = Vertex3Ds(pl->m_d.m_v.x, pl->m_d.m_v.y - pl->m_d.m_stroke, t->GetSurfaceHeight(pl->m_d.m_szSurface, pl->m_d.m_v.x, pl->m_d.m_v.y) + 25.f);
+      break;
+   }
+   default: return false;
+   }
+   float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f; // screen rectangle of the part (baked pixels), all its frames
+   for (const Frame& f : sp.frames)
+      if (f.w > 0.f)
+      {
+         x0 = std::min(x0, f.x);
+         y0 = std::min(y0, f.y);
+         x1 = std::max(x1, f.x + f.w);
+         y1 = std::max(y1, f.y + f.h);
+      }
+   const float da = sqrtf(sqrf(a.x - s_cam[0]) + sqrf(a.y - s_cam[1]) + sqrf(a.z - s_cam[2]));
+   for (Ball* ball : g_pplayer->m_vball)
+   {
+      if (!ball->m_d.m_visible)
+         continue;
+      const vec3& p = ball->GetPosition();
+      float cx, cy, rx;
+      ProjectBall(mvp, p, ball->GetRadius(), cx, cy, rx);
+      const float bx = (cx + 1.f) * 0.5f * s_bakedW, by = (1.f - cy) * 0.5f * s_bakedH, br = rx * 0.5f * s_bakedW;
+      if (bx + br < x0 || bx - br > x1 || by + br < y0 || by - br > y1)
+         continue;
+      const float db = sqrtf(sqrf(p.x - s_cam[0]) + sqrf(p.y - s_cam[1]) + sqrf(p.z - s_cam[2]));
+      if (db > da)
+         return true;
+   }
+   return false;
+}
+
+// overBalls: second pass after the balls: flippers of a raised level with a ball passing under them, and parts drawn by
+// state that are in front of a ball
+static void DrawParts(RenderDevice* rd, const ModelViewProj& mvp, bool overBalls = false)
 {
    for (const SpritePart& sp : s_parts)
    {
       float value;
       if (sp.kind == "riposo" || sp.kind == "palla")
          continue; // drawn by DrawRestLayer / DrawBall
-      if (overBalls && (sp.kind != "flipper" || !FlipperAboveBall(static_cast<Flipper*>(sp.part))))
+      if (IsState(sp.kind))
+      {
+         if (StatePartOverBall(sp, mvp) != overBalls)
+            continue;
+      }
+      else if (overBalls && (sp.kind != "flipper" || !FlipperAboveBall(static_cast<Flipper*>(sp.part))))
          continue;
       if (sp.kind == "flipper")
       {
@@ -503,6 +589,8 @@ static void DrawParts(RenderDevice* rd, bool overBalls = false)
             continue;
          value = hg->m_gateMover.m_angle;
       }
+      else if (IsState(sp.kind))
+         value = PartState(sp);
       else
          continue; // lights are drawn by DrawLights
       // Closest baked angle (spinners turn freely: the distance goes round the circle)
@@ -520,6 +608,8 @@ static void DrawParts(RenderDevice* rd, bool overBalls = false)
       for (const Frame& f : sp.frames)
          if (dist(f) < dist(*best))
             best = &f;
+      if (best->w <= 0.f)
+         continue; // nothing to show in this state (target dropped)
       const float x0 = best->x / s_bakedW * 2.f - 1.f, x1 = (best->x + best->w) / s_bakedW * 2.f - 1.f;
       const float yTop = 1.f - best->y / s_bakedH * 2.f, yBot = 1.f - (best->y + best->h) / s_bakedH * 2.f;
       DrawQuad(rd, s_atlas, x0, yBot, x1, yTop, best->u0, best->v0, best->u1, best->v1);
@@ -770,10 +860,10 @@ void Render(RenderView* view, bool runGameLogic)
    // Order: static table, moving parts, balls under the 'sopra' layer (ramps, rails...), lights (they also light the ramps), balls over it
    DrawQuad(rd, s_fondo, -1.f, -1.f, 1.f, 1.f);
    DrawRestLayer(rd);
-   DrawParts(rd);
+   const ModelViewProj& mvp = view->GetMVP();
+   DrawParts(rd, mvp);
 
    // Balls on the playfield level go under the 'sopra' layer, balls on ramps over it
-   const ModelViewProj& mvp = view->GetMVP();
    if (!s_dist.empty())
    {
       // Exact cover: each ball, then the patch of the table that is in front of it
@@ -785,7 +875,7 @@ void Render(RenderView* view, bool runGameLogic)
             DrawBall(rd, mvp, ball);
             DrawBallCover(rd, mvp, ball, n++);
          }
-      DrawParts(rd, true); // flippers of a raised level cover the ball passing under them
+      DrawParts(rd, mvp, true); // raised flippers and parts in front of a ball cover it
       static int s_camLog = 0;
       if (s_haveVP && !g_pplayer->m_vball.empty() && (s_camLog++ % 600) == 0)
       {
