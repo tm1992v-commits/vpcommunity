@@ -44,6 +44,19 @@ static int s_state = -1; // -1 not tried, 0 missing, 1 ready
 static Layer s_fondo, s_sopra, s_palla;
 static float s_soglia = 60.f; // Height (VPU) above which a ball is drawn over the 'sopra' layer
 static Layer s_atlas;
+// Screen fit: the baked images keep their proportions on any screen (side or top/bottom bars), clip space scale
+static float s_fitX = 1.f, s_fitY = 1.f;
+// Screen layout of the export (play2d.json 'schermo'): embedded backglass / score view as parts (0..1) of the baked screen
+static bool s_haveBackglassRect = false, s_haveScoreRect = false;
+static float s_backglassRect[4] = {}, s_scoreRect[4] = {};
+static void FitVerts(Vertex3D_NoTex2* v, int n)
+{
+   for (int i = 0; i < n; i++)
+   {
+      v[i].x *= s_fitX;
+      v[i].y *= s_fitY;
+   }
+}
 static float s_bakedW = 1.f, s_bakedH = 1.f; // Pixel size of the baked images (sprite rectangles are given in these pixels)
 
 // One baked frame of a moving part: its state value, where it goes on screen (baked pixels) and where it is in the atlas
@@ -207,6 +220,21 @@ bool IsReady(PinTable* table)
             }
             s_bakedW = j.value("larghezza", 1.f);
             s_bakedH = j.value("altezza", 1.f);
+            s_haveBackglassRect = s_haveScoreRect = false;
+            if (j.contains("schermo"))
+            {
+               const nlohmann::json& sc = j["schermo"];
+               auto rect = [&](const char* key, float* r) -> bool
+               {
+                  if (!sc.contains(key) || !sc[key].is_array() || sc[key].size() != 4)
+                     return false;
+                  for (int k = 0; k < 4; k++)
+                     r[k] = sc[key][k].get<float>();
+                  return true;
+               };
+               s_haveBackglassRect = rect("backglass", s_backglassRect);
+               s_haveScoreRect = rect("punteggio", s_scoreRect);
+            }
             if (j.contains("parti"))
                for (const auto& jp : j["parti"])
                {
@@ -269,11 +297,12 @@ static void DrawQuad(RenderDevice* rd, const Layer& l, float x0, float y0, float
    if (!l.sampler)
       return;
    // (x0,y0) bottom left, (x1,y1) top right in clip space; v0 is the top row of the image
-   const Vertex3D_NoTex2 v[4] = {
+   Vertex3D_NoTex2 v[4] = {
       { x1, y1, 0.f, 0.f, 0.f, 1.f, u1, v0 },
       { x0, y1, 0.f, 0.f, 0.f, 1.f, u0, v0 },
       { x1, y0, 0.f, 0.f, 0.f, 1.f, u1, v1 },
       { x0, y0, 0.f, 0.f, 0.f, 1.f, u0, v1 } };
+   FitVerts(v, 4);
    Shader* const sh = rd->m_DMDShader;
    const vec4 white(1.f, 1.f, 1.f, 1.f);
    sh->SetVector(ShaderUniform::vColor_Intensity, &white);
@@ -654,11 +683,12 @@ static void DrawLights(RenderDevice* rd)
       const Frame& fr = sp.frames[0];
       const float x0 = fr.x / s_bakedW * 2.f - 1.f, x1 = (fr.x + fr.w) / s_bakedW * 2.f - 1.f;
       const float yTop = 1.f - fr.y / s_bakedH * 2.f, yBot = 1.f - (fr.y + fr.h) / s_bakedH * 2.f;
-      const Vertex3D_NoTex2 v[4] = {
+      Vertex3D_NoTex2 v[4] = {
          { x1, yTop, 0.f, 0.f, 0.f, 1.f, fr.u1, fr.v0 },
          { x0, yTop, 0.f, 0.f, 0.f, 1.f, fr.u0, fr.v0 },
          { x1, yBot, 0.f, 0.f, 0.f, 1.f, fr.u1, fr.v1 },
          { x0, yBot, 0.f, 0.f, 0.f, 1.f, fr.u0, fr.v1 } };
+      FitVerts(v, 4);
       const vec4 c(1.f, 1.f, 1.f, f);
       sh->SetTechnique(ShaderTechnique::basic_noDMD);
       sh->SetTexture(ShaderUniform::tex_sprite, s_atlas.sampler, SamplerFilter::SF_BILINEAR, SamplerAddressMode::SA_CLAMP, SamplerAddressMode::SA_CLAMP);
@@ -702,12 +732,25 @@ static void DrawFlashers(RenderDevice* rd, const ModelViewProj& mvp)
          continue;
       for (auto& v : q)
       {
-         Vertex3Ds p(v.x, v.y, v.z);
-         mvp.GetModelViewProj(0).MultiplyVector(p);
-         v.x = p.x;
-         v.y = p.y;
+         if (s_haveVP)
+         {
+            // Baking camera, as the balls: always aligned with the baked images
+            double c[4];
+            for (int k = 0; k < 4; k++)
+               c[k] = v.x * s_vp[k] + v.y * s_vp[4 + k] + v.z * s_vp[8 + k] + s_vp[12 + k];
+            v.x = (float)(c[0] / c[3]);
+            v.y = (float)(c[1] / c[3]);
+         }
+         else
+         {
+            Vertex3Ds p(v.x, v.y, v.z);
+            mvp.GetModelViewProj(0).MultiplyVector(p);
+            v.x = p.x;
+            v.y = p.y;
+         }
          v.z = 0.f;
       }
+      FitVerts(q, 4);
       // Outline order p0 p1 p2 p3 -> triangle strip p0 p1 p3 p2
       const Vertex3D_NoTex2 strip[4] = { q[0], q[1], q[3], q[2] };
       const vec4 color((float)(d.m_color & 0xFF) / 255.f, (float)((d.m_color >> 8) & 0xFF) / 255.f, (float)((d.m_color >> 16) & 0xFF) / 255.f, opacity);
@@ -875,6 +918,19 @@ void Render(RenderView* view, bool runGameLogic)
    RenderTarget* const out = view->GetOutput();
 
    s_order = 1000000.f;
+   // Keep the proportions of the baked images on any screen: fit them inside it (bars on the free sides)
+   {
+      const float outAspect = (float)out->GetWidth() / (float)std::max(1, out->GetHeight());
+      const float bakedAspect = s_bakedW / std::max(1.f, s_bakedH);
+      s_fitX = s_fitY = 1.f;
+      if (s_bakedW > 1.f && fabsf(outAspect / bakedAspect - 1.f) > 0.005f)
+      {
+         if (outAspect > bakedAspect)
+            s_fitX = bakedAspect / outAspect;
+         else
+            s_fitY = outAspect / bakedAspect;
+      }
+   }
    rd->SetRenderTarget("Play2D"s, out, false, true);
    rd->Clear(clearType::TARGET | clearType::ZBUFFER, 0x00000000);
 
@@ -942,7 +998,22 @@ void Render(RenderView* view, bool runGameLogic)
    if (runGameLogic)
       g_pplayer->UpdateGameLogic();
 
-   // Embedded backglass / score view in the top band
+   // Embedded backglass / score view in the top band, where the export put them (same place on any screen)
+   if (!r->m_renderDevice->m_outputWnd.empty())
+   {
+      const VPX::Window* const wnd = r->m_renderDevice->m_outputWnd[0];
+      const float cw = (float)wnd->GetWidth(), ch = (float)wnd->GetHeight();
+      auto place = [&](VPX::RenderOutput& o, bool have, const float* rc)
+      {
+         if (!have || o.GetMode() != VPX::RenderOutput::OM_EMBEDDED || !o.GetEmbeddedWindow())
+            return;
+         const float left = (1.f - s_fitX) * 0.5f, top = (1.f - s_fitY) * 0.5f;
+         o.GetEmbeddedWindow()->SetPos((int)lroundf((left + rc[0] * s_fitX) * cw), (int)lroundf((top + rc[1] * s_fitY) * ch));
+         o.GetEmbeddedWindow()->SetSize((int)lroundf(rc[2] * s_fitX * cw), (int)lroundf(rc[3] * s_fitY * ch));
+      };
+      place(g_pplayer->m_backglassOutput, s_haveBackglassRect, s_backglassRect);
+      place(g_pplayer->m_scoreViewOutput, s_haveScoreRect, s_scoreRect);
+   }
    r->RenderEmbeddedAncillaryWindows(out);
 
    // FPS counter, top left of the band (setting ShowFPS)

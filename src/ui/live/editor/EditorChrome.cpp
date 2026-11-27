@@ -37,7 +37,7 @@ static string s_pending; // step waiting for the table save to end
 
 static string StepLabel(const string& step)
 {
-   return step == "fondo" ? "static table"s : step == "palette" ? "flippers"s : step == "luci" ? "lights"s : step == "pezzi" ? "moving parts"s : step == "palla" ? "ball"s : step == "tutti" ? "all steps"s : "check & export"s;
+   return step == "misura" ? "fitting the table"s : step == "anteprima" ? "preview"s : step == "fondo" ? "static table"s : step == "palette" ? "flippers"s : step == "luci" ? "lights"s : step == "pezzi" ? "moving parts"s : step == "palla" ? "ball"s : step == "tutti" ? "all steps"s : "check & export"s;
 }
 
 static string Quote(const std::filesystem::path& p)
@@ -48,9 +48,439 @@ static string Quote(const std::filesystem::path& p)
    return o + "'";
 }
 
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Screen & Framing: target screen, top band, table zoom/move, backglass and score view in the band. Saved per table in
+// '<table>_2d_lavoro/schermo_2d.json'; each launch writes '<table>_2d_lavoro/schermo_2d.ini' (the export profile with
+// these values) and bakes / previews with it. Values are free: the devices only fill in a starting width and height.
+struct Device
+{
+   const char* name;
+   int w, h;
+};
+static const Device s_devices[] = {
+   { "Phone 20:9 (1080 x 2400)", 1080, 2400 },
+   { "Phone 19.5:9 (1080 x 2340)", 1080, 2340 },
+   { "Phone 18:9 (1080 x 2160)", 1080, 2160 },
+   { "Phone / monitor 16:9 portrait (1080 x 1920)", 1080, 1920 },
+   { "Raspberry Pi 7\" display, portrait (480 x 800)", 480, 800 },
+   { "7\" monitor 1024 x 600, portrait (600 x 1024)", 600, 1024 },
+   { "Custom", 0, 0 },
+};
+static constexpr int CUSTOM_DEVICE = (int)(sizeof(s_devices) / sizeof(s_devices[0])) - 1;
+static constexpr int MAX_BAKE = 2000; // longest side of the baked images (memory on small devices, window on the PC)
+
+struct Area
+{
+   bool on;
+   float x, y, w, h; // parts (0..1) of the screen: x and w of its width, y and h of its height
+};
+struct ScreenSetup
+{
+   int device = 0;
+   int width = 1080, height = 2400;
+   float band = 0.f; // part of the screen height kept free at the top (0 = the table takes the whole height)
+   float zoom = 1.f, moveX = 0.f, moveY = 0.f;
+   float viewerZ = 70.f; // viewer height (cm): higher = flatter view, longer table
+   float tilt = 0.f;     // screen inclination (VPX setting ScreenInclination, degrees): the table seen more raised or lowered
+   Area backglass { true, 0.3f, 0.f, 0.4f, 0.13f };
+   Area score { false, 0.25f, 0.02f, 0.5f, 0.08f };
+};
+
+static std::filesystem::path WorkFolder(const std::filesystem::path& tablePath) { return tablePath.parent_path() / (tablePath.stem().string() + "_2d_lavoro"); }
+
+static ScreenSetup LoadScreen(const std::filesystem::path& tablePath)
+{
+   ScreenSetup ss;
+   try
+   {
+      std::ifstream f(WorkFolder(tablePath) / "schermo_2d.json");
+      if (!f)
+         return ss;
+      const nlohmann::json j = nlohmann::json::parse(f);
+      ss.device = clamp(j.value("dispositivo", 0), 0, CUSTOM_DEVICE);
+      ss.width = clamp(j.value("larghezza", 1080), 100, 8192);
+      ss.height = clamp(j.value("altezza", 2400), 100, 8192);
+      ss.band = clamp(j.value("fascia", 0.15f), 0.f, 0.4f);
+      ss.zoom = clamp(j.value("zoom", 1.f), 0.5f, 2.f);
+      ss.moveX = clamp(j.value("sposta_x", 0.f), -0.5f, 0.5f);
+      ss.moveY = clamp(j.value("sposta_y", 0.f), -0.5f, 0.5f);
+      ss.viewerZ = clamp(j.value("altezza_occhio", 70.f), 30.f, 400.f);
+      ss.tilt = clamp(j.value("inclinazione", 0.f), -30.f, 30.f);
+      auto area = [&](const char* key, Area& a)
+      {
+         if (!j.contains(key))
+            return;
+         const nlohmann::json& ja = j[key];
+         a.on = ja.value("attivo", a.on);
+         a.x = clamp(ja.value("x", a.x), 0.f, 1.f);
+         a.y = clamp(ja.value("y", a.y), 0.f, 1.f);
+         a.w = clamp(ja.value("w", a.w), 0.01f, 1.f);
+         a.h = clamp(ja.value("h", a.h), 0.01f, 1.f);
+      };
+      area("backglass", ss.backglass);
+      area("punteggio", ss.score);
+      if (j.value("formato_versione", 1) < 2)
+         for (Area* a : { &ss.backglass, &ss.score }) // version 1: areas were parts of the band height
+         {
+            a->y *= ss.band;
+            a->h *= ss.band;
+         }
+   }
+   catch (const std::exception&) { }
+   return ss;
+}
+
+static void SaveScreen(const std::filesystem::path& tablePath, const ScreenSetup& ss)
+{
+   std::error_code ec;
+   std::filesystem::create_directories(WorkFolder(tablePath), ec);
+   auto area = [](const Area& a) { return nlohmann::json { { "attivo", a.on }, { "x", a.x }, { "y", a.y }, { "w", a.w }, { "h", a.h } }; };
+   const nlohmann::json j = { { "formato_versione", 2 }, { "dispositivo", ss.device }, { "larghezza", ss.width }, { "altezza", ss.height }, { "fascia", ss.band },
+      { "zoom", ss.zoom }, { "sposta_x", ss.moveX }, { "sposta_y", ss.moveY }, { "altezza_occhio", ss.viewerZ }, { "inclinazione", ss.tilt }, { "backglass", area(ss.backglass) }, { "punteggio", area(ss.score) } };
+   std::ofstream f(WorkFolder(tablePath) / "schermo_2d.json", std::ios::trunc);
+   f << j.dump(2) << "\n";
+}
+
+// Size of the baked images (the screen, down to MAX_BAKE on the longest side) and of the VPX window that bakes them (half: AA x2)
+static void BakeSize(const ScreenSetup& ss, int& bakeW, int& bakeH, int& wndW, int& wndH)
+{
+   const float scale = std::min(1.f, (float)MAX_BAKE / (float)std::max(ss.width, ss.height));
+   wndW = std::max(50, (int)lroundf((float)ss.width * scale * 0.5f));
+   wndH = std::max(50, (int)lroundf((float)ss.height * scale * 0.5f));
+   bakeW = wndW * 2;
+   bakeH = wndH * 2;
+}
+
+// Sets 'key = value' in the [section] of an ini text (replaced if present, else added after the section header)
+static void IniSet(vector<string>& lines, const string& section, const string& key, const string& value)
+{
+   string current;
+   size_t header = string::npos;
+   for (size_t i = 0; i < lines.size(); i++)
+   {
+      const string& l = lines[i];
+      if (!l.empty() && l[0] == '[')
+      {
+         current = l.substr(1, l.find(']') - 1);
+         if (current == section)
+            header = i;
+         continue;
+      }
+      if (current != section)
+         continue;
+      const size_t eq = l.find('=');
+      if (eq == string::npos)
+         continue;
+      string k = l.substr(0, eq);
+      while (!k.empty() && (k.back() == ' ' || k.back() == '\t'))
+         k.pop_back();
+      if (k == key)
+      {
+         lines[i] = key + " = " + value;
+         return;
+      }
+   }
+   if (header == string::npos)
+   {
+      lines.push_back("[" + section + "]");
+      header = lines.size() - 1;
+   }
+   lines.insert(lines.begin() + (ptrdiff_t)header + 1, key + " = " + value);
+}
+
+// Export profile of this table: the shared profile + the Screen & Framing values. 'preview' = bigger window to look at
+static std::filesystem::path WriteProfile(const std::filesystem::path& tablePath, const std::filesystem::path& templ, bool preview)
+{
+   const ScreenSetup ss = LoadScreen(tablePath);
+   vector<string> lines;
+   {
+      std::ifstream f(templ);
+      string l;
+      while (std::getline(f, l))
+      {
+         if (!l.empty() && l.back() == '\r')
+            l.pop_back();
+         lines.push_back(l);
+      }
+   }
+   int bakeW, bakeH, wndW, wndH;
+   BakeSize(ss, bakeW, bakeH, wndW, wndH);
+   if (preview && wndH < 900)
+   {
+      // Small screens (7" displays): same proportions, bigger window on the PC to look at it
+      const float k = 900.f / (float)wndH;
+      wndW = (int)lroundf((float)wndW * k);
+      wndH = 900;
+   }
+   auto num = [](float v) { std::ostringstream o; o << v; return o.str(); };
+   IniSet(lines, "Player", "BGSet", "1");
+   IniSet(lines, "Player", "CabinetAutofitMode", "3");
+   IniSet(lines, "Player", "PlayfieldFullScreen", "0");
+   IniSet(lines, "Player", "PlayfieldWidth", std::to_string(wndW));
+   IniSet(lines, "Player", "PlayfieldHeight", std::to_string(wndH));
+   IniSet(lines, "Player", "AAFactor", "2.0");
+   IniSet(lines, "Player", "PlayfieldTopBand", num(ss.band));
+   IniSet(lines, "Player", "Export2DZoom", num(ss.zoom));
+   IniSet(lines, "Player", "Export2DOffsetX", num(ss.moveX));
+   IniSet(lines, "Player", "Export2DOffsetY", num(ss.moveY));
+   IniSet(lines, "Player", "Play2DMode", "0");
+   IniSet(lines, "Player", "ScreenPlayerZ", num(ss.viewerZ));
+   IniSet(lines, "Player", "ScreenInclination", num(ss.tilt));
+   auto area = [&](const string& section, const string& prefix, const Area& a)
+   {
+      IniSet(lines, section, prefix + "Output", a.on ? "2" : "0");
+      IniSet(lines, section, prefix + "WndX", std::to_string((int)lroundf(a.x * (float)wndW)));
+      IniSet(lines, section, prefix + "WndY", std::to_string((int)lroundf(a.y * (float)wndH)));
+      IniSet(lines, section, prefix + "Width", std::to_string(std::max(1, (int)lroundf(a.w * (float)wndW))));
+      IniSet(lines, section, prefix + "Height", std::to_string(std::max(1, (int)lroundf(a.h * (float)wndH))));
+   };
+   area("Backglass", "Backglass", ss.backglass);
+   area("ScoreView", "ScoreView", ss.score);
+   const std::filesystem::path out = WorkFolder(tablePath) / (preview ? "schermo_2d_anteprima.ini" : "schermo_2d.ini");
+   std::error_code ec;
+   std::filesystem::create_directories(out.parent_path(), ec);
+   std::ofstream f(out, std::ios::trunc);
+   for (const string& l : lines)
+      f << l << "\n";
+   return out;
+}
+
+
+static bool s_showScreen = false;
+static string s_panelRequest; // step asked by the panel ('anteprima' or 'misura'): EditorChrome saves the table, then launches it
+static std::atomic<bool> s_measureDone { false };
+static std::filesystem::path s_screenTable;
+static ScreenSetup s_ss;
+
+// Percent slider on a 0..1 (or -0.5..0.5) value
+static bool SliderPct(const char* label, float* v, float minPct, float maxPct, const char* fmt = "%.0f %%")
+{
+   float pct = *v * 100.f;
+   if (!ImGui::SliderFloat(label, &pct, minPct, maxPct, fmt, ImGuiSliderFlags_AlwaysClamp))
+      return false;
+   *v = pct / 100.f;
+   return true;
+}
+
+static bool AreaControls(const char* id, Area& a, const char* showLabel, float band)
+{
+   bool changed = false;
+   ImGui::PushID(id);
+   changed |= ImGui::Checkbox(showLabel, &a.on);
+   if (a.on)
+   {
+      changed |= SliderPct("Left", &a.x, 0.f, 100.f, "%.0f %% of the screen width");
+      changed |= SliderPct("Top", &a.y, 0.f, 100.f, "%.0f %% of the screen height");
+      changed |= SliderPct("Width", &a.w, 1.f, 100.f, "%.0f %% of the screen width");
+      changed |= SliderPct("Height", &a.h, 1.f, 100.f, "%.0f %% of the screen height");
+      ImGui::BeginDisabled(band <= 0.f);
+      if (ImGui::Button("Fill the band"))
+      {
+         a.x = a.y = 0.f;
+         a.w = 1.f;
+         a.h = band;
+         changed = true;
+      }
+      ImGui::EndDisabled();
+      ImGui::SameLine();
+      if (ImGui::Button("Top center, over the table"))
+      {
+         a.x = 0.3f;
+         a.y = 0.f;
+         a.w = 0.4f;
+         a.h = 0.13f;
+         changed = true;
+      }
+   }
+   ImGui::PopID();
+   return changed;
+}
+
+// Drawing of the screen: band, backglass, score display and the area the table is fitted in (with zoom and move)
+static void DrawLayout(const ScreenSetup& ss)
+{
+   const float boxH = 300.f * ImGui::GetIO().FontGlobalScale;
+   const float boxW = boxH * (float)ss.width / (float)ss.height;
+   const ImVec2 p0 = ImGui::GetCursorScreenPos();
+   const float x0 = p0.x + std::max(0.f, (ImGui::GetContentRegionAvail().x - boxW) * 0.5f), y0 = p0.y;
+   ImDrawList* const dl = ImGui::GetWindowDrawList();
+   const float bandH = boxH * ss.band;
+   dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x0 + boxW, y0 + boxH), IM_COL32(20, 20, 24, 255));
+   // Table area: under the band, zoomed and moved like the game does it
+   dl->PushClipRect(ImVec2(x0, y0 + bandH), ImVec2(x0 + boxW, y0 + boxH), true);
+   const float aw = boxW, ah = boxH - bandH;
+   const float cx = x0 + aw * 0.5f + ss.moveX * aw, cy = y0 + bandH + ah * 0.5f - ss.moveY * ah;
+   const ImVec2 t0(cx - aw * 0.5f * ss.zoom, cy - ah * 0.5f * ss.zoom), t1(cx + aw * 0.5f * ss.zoom, cy + ah * 0.5f * ss.zoom);
+   dl->AddRectFilled(t0, t1, IM_COL32(40, 120, 60, 200));
+   dl->AddText(ImVec2(t0.x + 4.f, std::max(t0.y, y0 + bandH) + 4.f), IM_COL32(230, 255, 230, 255), "Table");
+   dl->PopClipRect();
+   if (ss.band > 0.f)
+      dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x0 + boxW, y0 + bandH), IM_COL32(45, 45, 60, 255));
+   auto area = [&](const Area& a, ImU32 col, const char* name)
+   {
+      if (!a.on)
+         return;
+      const ImVec2 a0(x0 + a.x * boxW, y0 + a.y * boxH), a1(x0 + std::min(1.f, a.x + a.w) * boxW, y0 + std::min(1.f, a.y + a.h) * boxH);
+      dl->AddRectFilled(a0, a1, col);
+      dl->AddText(ImVec2(a0.x + 3.f, a0.y + 1.f), IM_COL32(255, 255, 255, 255), name);
+   };
+   area(ss.backglass, IM_COL32(60, 110, 200, 220), "Backglass");
+   area(ss.score, IM_COL32(200, 160, 40, 220), "Score");
+   dl->AddRect(ImVec2(x0, y0), ImVec2(x0 + boxW, y0 + boxH), IM_COL32(200, 200, 200, 255));
+   ImGui::Dummy(ImVec2(boxW, boxH));
+}
+
+static void RenderScreenPanel(PinTable* table)
+{
+   if (!s_showScreen)
+      return;
+   ImGui::SetNextWindowSize(ImVec2(470.f, 820.f), ImGuiCond_FirstUseEver);
+   if (!ImGui::Begin("Screen and Framing (2D export)", &s_showScreen))
+   {
+      ImGui::End();
+      return;
+   }
+   if (table->m_filename.empty())
+   {
+      ImGui::TextWrapped("Save the table first (File > Save As...): the screen settings are kept next to it.");
+      ImGui::End();
+      return;
+   }
+   const std::filesystem::path tablePath = table->m_filename;
+   bool autoFit = false;
+   if (tablePath != s_screenTable)
+   {
+      autoFit = !std::filesystem::exists(WorkFolder(tablePath) / "schermo_2d.json"); // first time: fit the table to the default screen
+      s_ss = LoadScreen(tablePath);
+      s_screenTable = tablePath;
+   }
+   ScreenSetup& ss = s_ss;
+   bool changed = false;
+   if (s_measureDone.exchange(false))
+   {
+      try
+      {
+         std::ifstream f(WorkFolder(tablePath) / "misura.json");
+         const nlohmann::json j = nlohmann::json::parse(f);
+         ss.band = clamp(j.value("fascia", ss.band), 0.f, 0.4f);
+         ss.zoom = clamp(j.value("zoom", 1.f), 0.5f, 2.f);
+         ss.moveX = clamp(j.value("sposta_x", 0.f), -0.5f, 0.5f);
+         ss.moveY = clamp(j.value("sposta_y", 0.f), -0.5f, 0.5f);
+         ss.viewerZ = clamp(j.value("altezza_occhio", ss.viewerZ), 30.f, 400.f);
+         // Backglass: the whole band, or top center over the table when the table takes the whole height
+         if (ss.band > 0.f)
+            ss.backglass = { ss.backglass.on, 0.f, 0.f, 1.f, ss.band };
+         else
+            ss.backglass = { ss.backglass.on, 0.3f, 0.f, 0.4f, 0.13f };
+         changed = true;
+      }
+      catch (const std::exception&) { }
+   }
+   ImGui::TextWrapped("Choose the screen the game will run on, then place the table and the backglass. These are starting values: you can change all of them.");
+
+   ImGui::SeparatorText("1. Screen");
+   if (ImGui::BeginCombo("Device", s_devices[ss.device].name))
+   {
+      for (int i = 0; i <= CUSTOM_DEVICE; i++)
+         if (ImGui::Selectable(s_devices[i].name, i == ss.device))
+         {
+            ss.device = i;
+            if (s_devices[i].w > 0)
+            {
+               ss.width = s_devices[i].w;
+               ss.height = s_devices[i].h;
+               autoFit = true; // new screen: fit the table to it again
+            }
+            changed = true;
+         }
+      ImGui::EndCombo();
+   }
+   int size[2] = { ss.width, ss.height };
+   if (ImGui::InputInt2("Width x height (pixels)", size))
+   {
+      ss.width = clamp(size[0], 100, 8192);
+      ss.height = clamp(size[1], 100, 8192);
+      if (ss.device != CUSTOM_DEVICE && (ss.width != s_devices[ss.device].w || ss.height != s_devices[ss.device].h))
+         ss.device = CUSTOM_DEVICE;
+      changed = true;
+   }
+   if (ImGui::IsItemDeactivatedAfterEdit())
+      autoFit = true;
+   int bakeW, bakeH, wndW, wndH;
+   BakeSize(ss, bakeW, bakeH, wndW, wndH);
+   ImGui::TextDisabled("Baked images: %d x %d pixels%s", bakeW, bakeH, std::max(ss.width, ss.height) > MAX_BAKE ? " (reduced, enough for this screen)" : "");
+   if (ss.width > ss.height)
+      ImGui::TextWrapped("Note: this is a landscape screen. Pinball tables are tall: if the display can be turned, choose its portrait size.");
+
+   const bool canRunPanel = !s_running && s_pending.empty() && s_panelRequest.empty();
+   ImGui::BeginDisabled(!canRunPanel);
+   if (ImGui::Button(ICON_LC_MOVE " Fit the table to the screen"))
+      autoFit = true;
+   ImGui::EndDisabled();
+   ImGui::SameLine();
+   ImGui::TextDisabled("(?)");
+   if (ImGui::IsItemHovered())
+      ImGui::SetTooltip("Automatic: the table fills the screen width, from the bottom edge up to the band\n(band 0 %% = up to the top edge; the backglass then goes over the top of the table).\nIt chooses the viewer height for that. Done by itself when you choose a screen.");
+
+   ImGui::SeparatorText("2. Top band (free space above the table)");
+   changed |= SliderPct("Band height", &ss.band, 0.f, 40.f, "%.0f %% of the screen");
+   ImGui::TextDisabled("0 %% = the table takes the whole height. Fit keeps this space.");
+
+   ImGui::SeparatorText("3. Table");
+   ImGui::TextWrapped("Never stretched. \"Fit the table to the screen\" makes it fill the width, from the bottom edge up to the band. Zoom and move it to change that.");
+   changed |= ImGui::SliderFloat("Viewer height", &ss.viewerZ, 30.f, 400.f, "%.0f cm (higher = flatter, longer table)", ImGuiSliderFlags_AlwaysClamp);
+   changed |= ImGui::SliderFloat("Table tilt", &ss.tilt, -30.f, 30.f, "%.0f degrees", ImGuiSliderFlags_AlwaysClamp);
+   if (ImGui::IsItemHovered())
+      ImGui::SetTooltip("VPX screen inclination: the table seen more raised or more lowered.\nAfter changing it, press \"Fit the table to the screen\" again.");
+   changed |= SliderPct("Zoom", &ss.zoom, 50.f, 150.f);
+   changed |= SliderPct("Move left / right", &ss.moveX, -25.f, 25.f, "%+.0f %%");
+   changed |= SliderPct("Move down / up", &ss.moveY, -25.f, 25.f, "%+.0f %%");
+   if (ImGui::Button("Reset table framing"))
+   {
+      ss.zoom = 1.f;
+      ss.moveX = ss.moveY = 0.f;
+      ss.viewerZ = 70.f;
+      ss.tilt = 0.f;
+      changed = true;
+   }
+
+   ImGui::SeparatorText("4. Backglass (video / image)");
+   ImGui::TextWrapped("In the band, or over the top of the table when there is no band.");
+   changed |= AreaControls("bg", ss.backglass, "Show the backglass", ss.band);
+
+   ImGui::SeparatorText("5. Score display (optional)");
+   changed |= AreaControls("score", ss.score, "Show the score display", ss.band);
+
+   ImGui::SeparatorText("Layout");
+   DrawLayout(ss);
+
+   ImGui::SeparatorText("Check");
+   const bool canRun = !s_running && s_pending.empty();
+   ImGui::BeginDisabled(!canRun);
+   if (ImGui::Button(ICON_LC_PLAY " Preview in VPX (play)"))
+   {
+      SaveScreen(tablePath, ss);
+      s_panelRequest = "anteprima";
+   }
+   ImGui::EndDisabled();
+   ImGui::TextWrapped("The preview opens the table in a separate window with this screen. Close it with Esc, then Quit.");
+   ImGui::TextWrapped("After changing the screen or the framing, bake again with Export 2D > Bake all steps.");
+   {
+      std::lock_guard lock(s_mutex);
+      if (!s_status.empty())
+         ImGui::TextDisabled("%s", s_status.c_str());
+   }
+   if (changed || autoFit)
+      SaveScreen(tablePath, ss);
+   if (autoFit && canRunPanel)
+      s_panelRequest = "misura";
+   ImGui::End();
+}
+
 static void Launch(const std::filesystem::path& tablePath, const string& step)
 {
-   const std::filesystem::path work = tablePath.parent_path() / (tablePath.stem().string() + "_2d_lavoro");
+   const std::filesystem::path work = WorkFolder(tablePath);
    const std::filesystem::path root = g_app->m_fileLocator.GetAppPath(FileLocator::AppSubFolder::Root);
    std::filesystem::path exe = root / "VPinballX_BGFX";
    std::error_code ec;
@@ -61,8 +491,23 @@ static void Launch(const std::filesystem::path& tablePath, const string& step)
    const std::filesystem::path prefs = root / "export2d";
    std::filesystem::create_directories(work, ec);
    const std::filesystem::path log = work / ("vpx_" + step + ".log");
-   const string cmd = "cd " + Quote(exe.parent_path()) + " && VPX_EXPORT2D=" + Quote(work) + " VPX_EXPORT2D_PASSO=" + step + " timeout 1800 " + Quote(exe) + " -PrefPath "
-      + Quote(prefs) + "/ -Ini " + Quote(prefs / "cabinet.ini") + " -Play " + Quote(tablePath) + " > " + Quote(log) + " 2>&1";
+   const bool preview = step == "anteprima";
+   const std::filesystem::path profile = WriteProfile(tablePath, prefs / "cabinet.ini", preview);
+   if (step == "misura")
+   {
+      std::error_code ec2;
+      std::filesystem::remove(work / "misura.json", ec2);
+   }
+   string fitEnv;
+   if (step == "misura")
+   {
+      std::ostringstream o;
+      o << "VPX_EXPORT2D_FASCIA=" << LoadScreen(tablePath).band << " ";
+      fitEnv = o.str();
+   }
+   const string env = preview ? ""s : fitEnv + "VPX_EXPORT2D=" + Quote(work) + " VPX_EXPORT2D_PASSO=" + step + " timeout 1800 ";
+   const string cmd = "cd " + Quote(exe.parent_path()) + " && " + env + Quote(exe) + " -PrefPath "
+      + Quote(prefs) + "/ -Ini " + Quote(profile) + " -Play " + Quote(tablePath) + " > " + Quote(log) + " 2>&1";
    s_running = true;
    {
       std::lock_guard lock(s_mutex);
@@ -96,6 +541,13 @@ static void Launch(const std::filesystem::path& tablePath, const string& step)
                }
                catch (const std::exception&) { }
             }
+         }
+         else if (step == "anteprima")
+            res = "Preview closed";
+         else if (step == "misura")
+         {
+            res = std::filesystem::exists(work / "misura.json") ? "Table fitted to the screen" : "Error while fitting, see " + PathToUTF8(log.filename());
+            s_measureDone = true;
          }
          else
             res = text.find("asset register updated") != string::npos ? "Done: " + StepLabel(step) : "Error, see " + PathToUTF8(log.filename());
@@ -147,6 +599,17 @@ void EditorChrome::Render(bool showFullUI)
 
    RenderMenuBar();
    RenderPreferences();
+   if (!m_editor.IsInspectMode())
+   {
+      PinTable* const table = m_editor.m_table->m_liveBaseTable ? m_editor.m_table->m_liveBaseTable : m_editor.m_table;
+      Export2DMenu::RenderScreenPanel(table);
+      if (!Export2DMenu::s_panelRequest.empty() && !Export2DMenu::s_running && Export2DMenu::s_pending.empty())
+      {
+         m_editor.SaveTable(); // the step reads the saved file
+         Export2DMenu::s_pending = Export2DMenu::s_panelRequest;
+         Export2DMenu::s_panelRequest.clear();
+      }
+   }
 }
 
 void EditorChrome::RenderMenuBar()
@@ -448,6 +911,9 @@ void EditorChrome::RenderMenuBar()
       {
          PinTable* const table = editor.m_table->m_liveBaseTable ? editor.m_table->m_liveBaseTable : editor.m_table;
          const bool canRun = !Export2DMenu::s_running && Export2DMenu::s_pending.empty() && !table->m_filename.empty();
+         if (ImGui::MenuItem(ICON_LC_MONITOR " Screen && Framing...", nullptr, Export2DMenu::s_showScreen, !table->m_filename.empty()))
+            Export2DMenu::s_showScreen = true;
+         ImGui::Separator();
          static const char* const steps[][2] = { { "fondo", "Bake static table" }, { "palette", "Bake flippers" }, { "luci", "Bake lights" },
             { "pezzi", "Bake moving parts" }, { "palla", "Bake ball" }, { "tutti", "Bake all steps" }, { "esporta", "Check && Export 2D" } };
          for (const auto& st : steps)

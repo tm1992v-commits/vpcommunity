@@ -381,15 +381,22 @@ void RenderView::EnsureLayout()
    float aspect = outW > 0 && outH > 0 ? static_cast<float>(outW) / static_cast<float>(outH) : GetDisplayAspectRatio();
    // Playfield top band (Export2D): the main view draws the table in the lower part of the output, leaving a band at the
    // top for the embedded backglass / score view. Framing uses the lower area aspect, then clip space is squeezed down.
-   const float topBand = (m_viewModeOverride == BG_INVALID && IsFullOutputArea()) ? GetPlayfieldTopBand(r->m_table) : 0.f;
+   // Export2D framing chosen by the user (Export 2D > Screen & Framing): extra zoom and move of the table inside its area
+   const bool mainOutput = m_viewModeOverride == BG_INVALID && IsFullOutputArea();
+   const float topBand = mainOutput ? GetPlayfieldTopBand(r->m_table) : 0.f;
+   const float zoom = mainOutput ? clamp(r->m_table->GetSettings().GetPlayer_Export2DZoom(), 0.5f, 2.f) : 1.f;
+   const float moveX = mainOutput ? clamp(r->m_table->GetSettings().GetPlayer_Export2DOffsetX(), -0.5f, 0.5f) : 0.f;
+   const float moveY = mainOutput ? clamp(r->m_table->GetSettings().GetPlayer_Export2DOffsetY(), -0.5f, 0.5f) : 0.f;
    if (topBand > 0.f)
       aspect /= 1.f - topBand;
    viewSetup.ComputeMVP(r->m_table, aspect, stereo, m_mvp, vec3(r->m_cam.x, r->m_cam.y, r->m_cam.z), r->m_inc);
-   if (topBand > 0.f)
+   if (topBand > 0.f || zoom != 1.f || moveX != 0.f || moveY != 0.f)
    {
+      // Clip space: zoom around the center of the table area, move (the area is 2 units wide and high), then squeeze the area below the band
+      const Matrix3D frame = Matrix3D::MatrixScale(zoom, zoom, 1.f) * Matrix3D::MatrixTranslate(2.f * moveX, 2.f * moveY, 0.f);
       const Matrix3D squeeze = Matrix3D::MatrixScale(1.f, 1.f - topBand, 1.f) * Matrix3D::MatrixTranslate(0.f, -topBand, 0.f);
       for (unsigned int eye = 0; eye < m_mvp.m_nEyes; eye++)
-         m_mvp.SetProj(eye, m_mvp.GetProj(eye) * squeeze);
+         m_mvp.SetProj(eye, m_mvp.GetProj(eye) * frame * squeeze);
    }
    for (unsigned int eye = 0; eye < m_mvp.m_nEyes; eye++)
       m_isStaticPrepassDirty |= !(m_mvp.GetView(eye) == m_initialMVP.GetView(eye)) || !(m_mvp.GetProj(eye) == m_initialMVP.GetProj(eye));

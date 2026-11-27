@@ -170,6 +170,9 @@ PropEnum(Player, CabinetAutofitMode, "Cabinet Autofit Mode"s, "Select between ma
 PropFloat(Player, CabinetAutofitPos, "Cabinet Autofit Pos"s, "Relative lower flipper bat position when using automatic view fitting (0% for bottom of screen, 100% for top)"s, 0.f, 0.2f, 0.05f);
 PropInt(Player, Play2DMode, "2D Play Mode"s, "Export2D runtime: 0 = normal, 1 = only draw balls and flippers over the static prepass (performance ceiling test), 2 = lightweight 2D drawing from the baked folder <table>_2d"s, 0, 2, 0);
 PropFloat(Player, PlayfieldTopBand, "Playfield Top Band"s, "Part of the playfield window height kept free at the top for embedded backglass / score view (0 = none); the table is drawn below it"s, 0.f, 0.6f, 0.f);
+PropFloat(Player, Export2DZoom, "Table Zoom"s, "Export2D framing: extra zoom of the table area on top of the automatic fit (1 = fit, below 1 smaller, above 1 bigger)"s, 0.5f, 2.f, 1.f);
+PropFloat(Player, Export2DOffsetX, "Table Move X"s, "Export2D framing: horizontal move of the table, part of the table area width (positive = right)"s, -0.5f, 0.5f, 0.f);
+PropFloat(Player, Export2DOffsetY, "Table Move Y"s, "Export2D framing: vertical move of the table, part of the table area height (positive = up)"s, -0.5f, 0.5f, 0.f);
 
 // Aliasing & sharpening
 PropFloatStepped(Player, AAFactor, "Full Scene Anti Aliasing"s,
@@ -650,7 +653,7 @@ PropFloat(Player, LockbarWidth, "Lockbar Width"s, "Lockbar width in centimeters 
 PropFloat(Player, LockbarHeight, "Lockbar Height"s, "Lockbar height in centimeters (measured on the cabinet, from ground to top of lockbar)"s, 0.f, 250.f, 85.f);
 PropFloat(Player, ScreenPlayerX, "Player X"s, "Player X position in real world, expressed from the bottom center of the playfield, in centimeters"s, -30.f, 30.f, 0.f);
 PropFloat(Player, ScreenPlayerY, "Player Y"s, "Player Y position in real world, expressed from the bottom center of the playfield, in centimeters"s, -70.f, 30.f, -10.f);
-PropFloat(Player, ScreenPlayerZ, "Player Z"s, "Player Z position in real world, expressed from the bottom center of the playfield, in centimeters"s, 30.f, 100.f, 70.f);
+PropFloat(Player, ScreenPlayerZ, "Player Z"s, "Player Z position in real world, expressed from the bottom center of the playfield, in centimeters"s, 30.f, 400.f, 70.f); // Export2D: up to 4 m (flatter view, longer table)
 
 // Overall scene lighting settings
 PropBool(Player, OverrideTableEmissionScale, "Override Table Light Level"s, "Replace default table light level by a fixed/custom one"s, false);

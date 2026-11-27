@@ -1502,6 +1502,15 @@ static bool BakeFinal()
       for (int x = 0; x < W; x++)
          sopra[((size_t)y * W + x) * 4 + 3] = 0;
 
+   // Top band: black (the cabinet above the table is not wanted; the backglass and the score display are drawn there)
+   for (int y = 0; y < std::min(bandRows, H); y++)
+      for (int x = 0; x < W; x++)
+      {
+         uint8_t* const px = &rgba[((size_t)y * W + x) * 4];
+         px[0] = px[1] = px[2] = 0;
+         px[3] = 255;
+      }
+
    // Write the final folder
    const std::filesystem::path out = FinalFolder();
    std::error_code ec;
@@ -1523,6 +1532,25 @@ static bool BakeFinal()
    j["inv_vp"] = std::vector<double>(inv, inv + 16);
    j["z_vicino"] = gl ? -1.0 : 0.0;
    j["fascia_alto"] = band;
+   {
+      // Screen layout chosen in Export 2D > Screen & Framing: embedded backglass / score view as parts (0..1) of the whole
+      // screen, so the game puts them in the same place on any screen size (and keeps proportions with side bars)
+      nlohmann::json sc;
+      sc["fascia"] = band;
+      const VPX::Window* const wnd = g_pplayer->m_renderer->m_renderDevice->m_outputWnd.empty() ? nullptr : g_pplayer->m_renderer->m_renderDevice->m_outputWnd[0];
+      auto embedded = [&](const char* key, const VPX::RenderOutput& o)
+      {
+         if (o.GetMode() != VPX::RenderOutput::OM_EMBEDDED || !o.GetEmbeddedWindow() || !wnd || wnd->GetWidth() <= 0 || wnd->GetHeight() <= 0)
+            return;
+         int x, y;
+         o.GetEmbeddedWindow()->GetPos(x, y);
+         const double ww = wnd->GetWidth(), wh = wnd->GetHeight();
+         sc[key] = { x / ww, y / wh, o.GetEmbeddedWindow()->GetWidth() / ww, o.GetEmbeddedWindow()->GetHeight() / wh };
+      };
+      embedded("backglass", g_pplayer->m_backglassOutput);
+      embedded("punteggio", g_pplayer->m_scoreViewOutput);
+      j["schermo"] = sc;
+   }
    j["parti"] = parti;
    {
       std::ofstream f(out / "play2d.json", std::ios::trunc);
@@ -1564,10 +1592,103 @@ bool IsBakingLight() { return s_onlyPart != nullptr && s_onlyPart->GetItemType()
 
 bool SkipPart(IEditable* part) { return s_onlyPart != nullptr && std::find(s_drawn.begin(), s_drawn.end(), part) == s_drawn.end(); }
 
+// Step 'misura' (Export 2D > Screen & Framing > Fit): the playfield fills the screen width, its bottom on the bottom edge
+// and its top right under the wanted band (0 = the table takes the whole height, the backglass goes over its top). The
+// viewer height is searched for that: higher = flatter and longer table. When even the flattest view leaves space, it
+// becomes the band; when the most 3D view (70 cm) is already too long, the table fills the height (bars on the sides).
+static void Measure()
+{
+   PinTable* const t = g_pplayer->m_ptable;
+   const Settings& st = t->GetSettings();
+   const VPX::Window* const wnd = g_pplayer->m_renderer->m_renderDevice->m_outputWnd[0];
+   const float screenAspect = (float)wnd->GetWidth() / (float)std::max(1, wnd->GetHeight());
+   float wantedBand = 0.f;
+   if (const char* const v = std::getenv("VPX_EXPORT2D_FASCIA"); v && *v)
+      wantedBand = clamp((float)atof(v), 0.f, 0.4f);
+   vec3 playerPos(st.GetPlayer_ScreenPlayerX(), st.GetPlayer_ScreenPlayerY(), st.GetPlayer_ScreenPlayerZ());
+   // Playfield rectangle on screen, in clip space of the table area under a band (same layout as RenderView)
+   auto bounds = [&](float band, float& x0, float& x1, float& y0, float& y1)
+   {
+      ViewSetup vs = t->mViewSetups[BG_FULLSCREEN];
+      const float aspect = screenAspect / (1.f - band);
+      vs.SetWindowAutofit(t, playerPos, aspect, st.GetPlayer_CabinetAutofitPos(), false, true, [](string) { });
+      ModelViewProj mvp;
+      vs.ComputeMVP(t, aspect, false, mvp);
+      x0 = y0 = 1e9f;
+      x1 = y1 = -1e9f;
+      for (const Vertex3Ds& c : { Vertex3Ds(t->m_left, t->m_top, 0.f), Vertex3Ds(t->m_right, t->m_top, 0.f), Vertex3Ds(t->m_left, t->m_bottom, 0.f), Vertex3Ds(t->m_right, t->m_bottom, 0.f) })
+      {
+         Vertex3Ds p = c;
+         mvp.GetModelViewProj(0).MultiplyVector(p);
+         x0 = std::min(x0, p.x);
+         x1 = std::max(x1, p.x);
+         y0 = std::min(y0, p.y);
+         y1 = std::max(y1, p.y);
+      }
+   };
+   // Free space left in the table area when the table fills the width (negative: the table is taller than the area)
+   auto spare = [&](float band)
+   {
+      float x0, x1, y0, y1;
+      bounds(band, x0, x1, y0, y1);
+      return (1.f - band) * (1.f - (y1 - y0) / (x1 - x0));
+   };
+   constexpr float Z_MIN = 70.f, Z_MAX = 400.f;
+   playerPos.z = Z_MIN;
+   if (spare(wantedBand) > 0.f)
+   {
+      playerPos.z = Z_MAX;
+      if (spare(wantedBand) < 0.f)
+      {
+         float lo = Z_MIN, hi = Z_MAX;
+         for (int i = 0; i < 24; i++)
+         {
+            playerPos.z = 0.5f * (lo + hi);
+            (spare(wantedBand) > 0.f ? lo : hi) = playerPos.z;
+         }
+         playerPos.z = hi; // the table just fills the height (never a gap at the top)
+      }
+   }
+   // Band: the wanted one, plus the space the flattest view could not fill
+   float band = wantedBand;
+   for (int i = 0; i < 12; i++)
+   {
+      const float s = spare(band);
+      if (s <= 0.001f)
+         break;
+      band = std::min(band + s, 0.4f);
+   }
+   float x0, x1, y0, y1;
+   bounds(band, x0, x1, y0, y1);
+   const bool fillHeight = (y1 - y0) > (x1 - x0) * 1.0005f;
+   const float zoom = fillHeight ? 2.f / (y1 - y0) : 2.f / (x1 - x0);
+   const float moveX = -zoom * (x0 + x1) * 0.25f; // centered (the move is in half area units, see RenderView)
+   const float moveY = (-1.f - zoom * y0) * 0.5f;  // playfield bottom on the bottom edge
+   PLOGI << "Export2D: fit bounds x " << x0 << " " << x1 << " y " << y0 << " " << y1 << " band " << band << " viewer " << playerPos.z;
+   nlohmann::json j = { { "fascia", band }, { "zoom", zoom }, { "sposta_x", moveX }, { "sposta_y", moveY }, { "altezza_occhio", playerPos.z },
+      { "riempie", fillHeight ? "altezza" : "larghezza" } };
+   std::error_code ec;
+   std::filesystem::create_directories(s_folder, ec);
+   std::ofstream f(s_folder / "misura.json", std::ios::trunc);
+   f << j.dump(2) << "\n";
+   PLOGI << "Export2D: screen fit measured " << j.dump();
+}
+
 void BeforeRender()
 {
    if (s_enabled != 1)
       return;
+   if (s_passo == "misura")
+   {
+      static bool done = false;
+      if (!done && g_pplayer)
+      {
+         done = true;
+         Measure();
+         g_pplayer->SetCloseState(Player::CS_CLOSE_APP);
+      }
+      return;
+   }
    std::lock_guard lock(s_mutex);
    if (s_sphase == SPhase::Build)
    {
