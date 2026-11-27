@@ -51,7 +51,7 @@ static bool Passo(const string& p) { return s_passo == p || (s_passo == "tutti" 
 static bool IsMover(const string& kind) { return kind == "spinner" || kind == "cancello"; } // parts with a physical angle
 // Parts drawn by state (one number in VPX): bumper ring drop, target drop or hit movement, plunger position
 static bool IsState(const string& kind) { return kind == "bumper" || kind == "bersaglio" || kind == "lanciatore"; }
-static string PassoDi(const string& kind) { return kind == "flipper" ? "palette"s : kind == "luce" ? "luci"s : (kind == "riposo" || IsMover(kind) || IsState(kind)) ? "pezzi"s : "palla"s; }
+static string PassoDi(const string& kind) { return kind == "flipper" ? "palette"s : (kind == "luce" || kind == "luce_rif") ? "luci"s : (kind == "riposo" || IsMover(kind) || IsState(kind)) ? "pezzi"s : "palla"s; }
 
 #if defined(ENABLE_BGFX)
 static std::mutex s_mutex;
@@ -352,6 +352,7 @@ static std::vector<uint8_t> s_sColorData, s_sDepthData;
 static uint32_t s_sReadyFrame = UINT32_MAX;
 static int s_sWidth = 0, s_sHeight = 0;
 static std::vector<float> s_prepassDepth;
+static std::vector<uint8_t> s_lightRef; // whole table with every part at rest and all lights off: lights are measured against it
 static bool s_forceDepth = false; // depth only capture of the parts at rest
 static std::map<string, string> s_spritesJson; // step -> sprite list being written (sprite_<step>.json)
 static std::map<string, int> s_spritesWritten;
@@ -565,6 +566,18 @@ static void BuildJobs()
       s_jobs.push_back({ g_pplayer->m_ptable->GetParts()[0], "riposo"s, "riposo"s, 1, 0.f, g });
    }
    // Lights: each one alone at full intensity (all the others off), as an additive image over the static table
+   // Each light is baked with every part at rest in the scene (bumper caps, targets, toys lit by it), against the same
+   // scene with all lights off (first job): the image holds the light glow on the moving parts too
+   s_lightRef.clear();
+   if (const char* const v = std::getenv("VPX_EXPORT2D_LUCI"); Passo("luci") && !(v && *v == '0'))
+      for (IEditable* part : g_pplayer->m_ptable->GetParts())
+         if (part->GetItemType() == eItemLight && static_cast<Light*>(part)->m_d.m_visible)
+         {
+            const int g = (int)s_groups.size();
+            s_groups.push_back({ part, {}, {} });
+            s_jobs.push_back({ part, "luci_spente"s, "luce_rif"s, 0, 0.f, g });
+            break;
+         }
    if (const char* const v = std::getenv("VPX_EXPORT2D_LUCI"); Passo("luci") && !(v && *v == '0'))
       for (IEditable* part : g_pplayer->m_ptable->GetParts())
          if (part->GetItemType() == eItemLight)
@@ -1226,6 +1239,7 @@ static bool BakeFinal()
    };
    std::vector<Img> imgs;
    std::vector<nlohmann::json> emptyStates;
+   std::vector<float> refLin; // lights reference (parts at rest, lights off), linear colors, rows from the top
    for (const char* const passo : { "palette", "luci", "pezzi", "palla" })
    {
       nlohmann::json list;
@@ -1249,6 +1263,24 @@ static bool BakeFinal()
          }
          if (!w || !h)
             continue;
+         if (e.value("tipo", ""s) == "luce_rif")
+         {
+            std::vector<uint8_t> raw;
+            if (w != W || h != H || !ReadBinary(s_folder / e.value("file", ""s), raw, N * 8))
+            {
+               PLOGE << "Export2D: lights reference missing or with a wrong size";
+               return false;
+            }
+            refLin.resize(N * 3);
+            for (int y = 0; y < H; y++)
+               for (int x = 0; x < W; x++)
+               {
+                  const uint16_t* const c = reinterpret_cast<const uint16_t*>(raw.data()) + ((size_t)(bottom ? H - 1 - y : y) * W + x) * 4;
+                  for (int k = 0; k < 3; k++)
+                     refLin[((size_t)y * W + x) * 3 + k] = HalfToFloat(c[k]);
+               }
+            continue;
+         }
          if (e.value("tipo", ""s) == "riposo_prof")
          {
             // Parts at rest in the distance map (opaque and transparent ones): the ball passes under them
@@ -1312,7 +1344,7 @@ static bool BakeFinal()
                else if (kind == "luce")
                {
                   uint8_t pre[3];
-                  Tonemap(&lin[ti * 3], pre);
+                  Tonemap(refLin.empty() ? &lin[ti * 3] : &refLin[ti * 3], pre);
                   for (int k = 0; k < 3; k++)
                   {
                      o[k] = (uint8_t)std::max(0, (int)t[k] - (int)pre[k]);
@@ -1590,6 +1622,17 @@ void BeforeRender()
       }
       if (IsState(job.kind))
          grp.drawn = { job.part };
+      if (job.kind == "luce" || job.kind == "luce_rif")
+      {
+         grp.drawn.clear();
+         for (IEditable* part : g_pplayer->m_ptable->GetParts())
+         {
+            const ItemTypeEnum t = part->GetItemType();
+            if (t == eItemBall || t == eItemFlasher || (t == eItemLight && (job.kind == "luce_rif" || part != job.part)))
+               continue;
+            grp.drawn.push_back(part);
+         }
+      }
       s_onlyPart = job.part;
       s_drawn = job.step < 0 ? std::vector<IEditable*> { job.part } : grp.drawn;
       ApplyJobState(job);
@@ -1673,6 +1716,18 @@ static bool SaveSprite(const SpriteJob& job, bool allowEmpty)
       PLOGE << "Export2D: sprite buffer " << w << "x" << h << " " << FormatName(s_sColorFormat) << " does not match the static prepass, skipped";
       return true;
    }
+   if (job.kind == "luce_rif")
+   {
+      // Reference for the lights: whole screen, RGBA16F, rows as fondo_colore.bin
+      s_lightRef = s_sColorData;
+      const string file = "sprite/luci/luci_spente.bin";
+      WriteRaw(s_folder / file, s_sColorData);
+      std::ostringstream e;
+      e << (s_spritesWritten["luci"]++ ? ",\n" : "") << "    {\"nome\": \"luci_spente\", \"tipo\": \"luce_rif\", \"passo\": 0, \"valore\": 0, \"x\": 0, \"y\": 0, \"w\": " << w
+        << ", \"h\": " << h << ", \"file\": \"" << file << "\"}";
+      s_spritesJson["luci"] += e.str();
+      return true;
+   }
    if (job.kind == "riposo" && job.step == 1)
    {
       // Depth of the table with the parts at rest (D32F, whole screen, rows as fondo_profondita.bin)
@@ -1715,9 +1770,9 @@ static bool SaveSprite(const SpriteJob& job, bool allowEmpty)
          }
          else if (job.kind == "luce")
          {
-            // Light: the pixels it brightens (difference with the static prepass color)
+            // Light: the pixels it brightens (difference with the table at rest with all lights off, else the static table)
             const uint16_t* const a = reinterpret_cast<const uint16_t*>(s_sColorData.data() + i * 8);
-            const uint16_t* const b = reinterpret_cast<const uint16_t*>(s_colorData.data() + i * 8);
+            const uint16_t* const b = reinterpret_cast<const uint16_t*>((s_lightRef.size() == s_sColorData.size() ? s_lightRef : s_colorData).data() + i * 8);
             float d = 0.f;
             for (int k = 0; k < 3; k++)
                d = std::max(d, HalfToFloat(a[k]) - HalfToFloat(b[k]));

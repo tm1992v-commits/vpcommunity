@@ -796,6 +796,36 @@ void TestGrid()
          [](bool) { s_k++; s_busy = false; }, 4);
       return;
    }
+   // PLAY2D_COLPO=bumper name: a ball shot at that bumper at start; every frame the lights near it and the ring are logged
+   if (const char* const target = std::getenv("PLAY2D_COLPO"))
+   {
+      static int s_f = 0;
+      static Bumper* s_b = nullptr;
+      if (++s_f == 120)
+         for (IEditable* part : g_pplayer->m_ptable->GetParts())
+            if (part->GetItemType() == eItemBumper && part->GetName() == target)
+            {
+               s_b = static_cast<Bumper*>(part);
+               const float z = g_pplayer->m_ptable->GetSurfaceHeight(s_b->m_d.m_szSurface, s_b->m_d.m_vCenter.x, s_b->m_d.m_vCenter.y) + 25.f;
+               g_pplayer->CreateBall(s_b->m_d.m_vCenter.x + (float)atof(std::getenv("PLAY2D_COLPO_DX") ? std::getenv("PLAY2D_COLPO_DX") : "0"), s_b->m_d.m_vCenter.y + 110.f, z, 0.f, -(float)atof(std::getenv("PLAY2D_COLPO_V") ? std::getenv("PLAY2D_COLPO_V") : "20"), 0.f, 25.f, 1.f);
+            }
+      if (const char* const dir = std::getenv("PLAY2D_CATTURE"); dir && (s_f == 115 || s_f == 125))
+         g_pplayer->m_renderer->m_renderDevice->CaptureScreenshot({ g_pplayer->m_playfieldWnd }, { std::filesystem::path(dir) / ("colpo_" + std::to_string(s_f) + ".png") }, [](bool) { }, 1);
+      if (s_b && s_f < 300)
+      {
+         std::ostringstream o;
+         o << "Play2D test frame " << s_f << " ring " << (s_b->GetHitCircle() ? s_b->GetHitCircle()->m_bumperanim_ringAnimOffset : 0.f);
+         for (IEditable* part : g_pplayer->m_ptable->GetParts())
+            if (part->GetItemType() == eItemLight)
+            {
+               const Light* const l = static_cast<Light*>(part);
+               const float dx = l->m_d.m_vCenter.x - s_b->m_d.m_vCenter.x, dy = l->m_d.m_vCenter.y - s_b->m_d.m_vCenter.y;
+               if (dx * dx + dy * dy < 150.f * 150.f && l->m_currentIntensity > 0.001f)
+                  o << ' ' << part->GetName() << '=' << l->m_currentIntensity;
+            }
+         PLOGI << o.str();
+      }
+   }
    const char* const mode = std::getenv("PLAY2D_PROVA_GRIGLIA");
    if (!mode)
       return;
