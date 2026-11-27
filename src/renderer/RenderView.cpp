@@ -387,13 +387,18 @@ void RenderView::EnsureLayout()
    const float zoom = mainOutput ? clamp(r->m_table->GetSettings().GetPlayer_Export2DZoom(), 0.5f, 2.f) : 1.f;
    const float moveX = mainOutput ? clamp(r->m_table->GetSettings().GetPlayer_Export2DOffsetX(), -0.5f, 0.5f) : 0.f;
    const float moveY = mainOutput ? clamp(r->m_table->GetSettings().GetPlayer_Export2DOffsetY(), -0.5f, 0.5f) : 0.f;
+   const float stretchX = mainOutput ? clamp(r->m_table->GetSettings().GetPlayer_Export2DStretchX(), 0.5f, 1.5f) : 1.f;
+   const float stretchY = mainOutput ? clamp(r->m_table->GetSettings().GetPlayer_Export2DStretchY(), 0.5f, 1.5f) : 1.f;
    if (topBand > 0.f)
       aspect /= 1.f - topBand;
    viewSetup.ComputeMVP(r->m_table, aspect, stereo, m_mvp, vec3(r->m_cam.x, r->m_cam.y, r->m_cam.z), r->m_inc);
-   if (topBand > 0.f || zoom != 1.f || moveX != 0.f || moveY != 0.f)
+   if (topBand > 0.f || zoom != 1.f || moveX != 0.f || moveY != 0.f || stretchX != 1.f || stretchY != 1.f)
    {
-      // Clip space: zoom around the center of the table area, move (the area is 2 units wide and high), then squeeze the area below the band
-      const Matrix3D frame = Matrix3D::MatrixScale(zoom, zoom, 1.f) * Matrix3D::MatrixTranslate(2.f * moveX, 2.f * moveY, 0.f);
+      // Clip space: zoom around the center of the table area, move (the area is 2 units wide and high), then stretch the
+      // view only (width around the center, height from the bottom edge, where the fit puts the bottom of the table),
+      // then squeeze the area below the band. The table itself (its real sizes, the physics) is never changed.
+      const Matrix3D stretch = Matrix3D::MatrixTranslate(0.f, 1.f, 0.f) * Matrix3D::MatrixScale(stretchX, stretchY, 1.f) * Matrix3D::MatrixTranslate(0.f, -1.f, 0.f);
+      const Matrix3D frame = Matrix3D::MatrixScale(zoom, zoom, 1.f) * Matrix3D::MatrixTranslate(2.f * moveX, 2.f * moveY, 0.f) * stretch;
       const Matrix3D squeeze = Matrix3D::MatrixScale(1.f, 1.f - topBand, 1.f) * Matrix3D::MatrixTranslate(0.f, -topBand, 0.f);
       for (unsigned int eye = 0; eye < m_mvp.m_nEyes; eye++)
          m_mvp.SetProj(eye, m_mvp.GetProj(eye) * frame * squeeze);

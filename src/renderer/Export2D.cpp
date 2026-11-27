@@ -1021,6 +1021,90 @@ static void Tonemap(const float* c, uint8_t* o)
    }
 }
 
+// Color sample for the editor panel (see Export2D.h): read in the editor process, it does not need an export running
+bool LoadColorSample(const std::filesystem::path& workFolder, int maxSide, std::vector<float>& rgb, int& width, int& height)
+{
+   rgb.clear();
+   width = height = 0;
+   try
+   {
+      std::ifstream jf(workFolder / "fondo.json");
+      if (!jf)
+         return false;
+      const nlohmann::json j = nlohmann::json::parse(jf);
+      const int w = j.value("larghezza", 0), h = j.value("altezza", 0);
+      const string fmt = j.value("formato_colore", ""s);
+      const bool bottomUp = j.value("origine_y", "alto"s) == "basso";
+      const size_t bpp = fmt == "RGBA16F" ? 8 : fmt == "RGBA32F" ? 16 : (fmt == "RGBA8" || fmt == "BGRA8") ? 4 : 0;
+      if (w <= 0 || h <= 0 || bpp == 0)
+         return false;
+      std::ifstream bf(workFolder / "fondo_colore.bin", std::ios::binary);
+      std::vector<uint8_t> data((size_t)w * h * bpp);
+      if (!bf.read(reinterpret_cast<char*>(data.data()), (std::streamsize)data.size()))
+         return false;
+      const float k = std::min(1.f, (float)maxSide / (float)std::max(w, h));
+      width = std::max(1, (int)((float)w * k));
+      height = std::max(1, (int)((float)h * k));
+      rgb.resize((size_t)width * height * 3);
+      for (int y = 0; y < height; y++)
+         for (int x = 0; x < width; x++)
+         {
+            // Box average of the source pixels under this one
+            const int sx0 = x * w / width, sx1 = std::max(sx0 + 1, (x + 1) * w / width);
+            const int sy0 = y * h / height, sy1 = std::max(sy0 + 1, (y + 1) * h / height);
+            float c[3] = { 0.f, 0.f, 0.f };
+            int n = 0;
+            for (int sy = sy0; sy < sy1; sy += std::max(1, (sy1 - sy0) / 4))
+               for (int sx = sx0; sx < sx1; sx += std::max(1, (sx1 - sx0) / 4))
+               {
+                  const int row = bottomUp ? h - 1 - sy : sy;
+                  const uint8_t* px = data.data() + ((size_t)row * w + sx) * bpp;
+                  for (int i = 0; i < 3; i++)
+                  {
+                     float v;
+                     if (bpp == 8)
+                        v = HalfToFloat(reinterpret_cast<const uint16_t*>(px)[i]);
+                     else if (bpp == 16)
+                        v = reinterpret_cast<const float*>(px)[i];
+                     else
+                     {
+                        const float s8 = (float)px[fmt == "BGRA8" ? 2 - i : i] / 255.f; // 8 bits: sRGB, back to linear
+                        v = s8 <= 0.04045f ? s8 / 12.92f : std::pow((s8 + 0.055f) / 1.055f, 2.4f);
+                     }
+                     c[i] += v;
+                  }
+                  n++;
+               }
+            for (int i = 0; i < 3; i++)
+               rgb[((size_t)y * width + x) * 3 + i] = c[i] / (float)std::max(1, n);
+         }
+      return true;
+   }
+   catch (const std::exception&)
+   {
+      rgb.clear();
+      width = height = 0;
+      return false;
+   }
+}
+
+void TonemapColorSample(const std::vector<float>& rgb, float brightness, float contrast, float saturation, std::vector<uint8_t>& rgba)
+{
+   const PictureSettings keep = s_pic;
+   s_pic.luminosita = std::clamp(brightness, 0.1f, 8.f);
+   s_pic.contrasto = std::clamp(contrast, 0.2f, 3.f);
+   s_pic.saturazione = std::clamp(saturation, 0.f, 3.f);
+   s_pic.agx = true;
+   const size_t n = rgb.size() / 3;
+   rgba.resize(n * 4);
+   for (size_t i = 0; i < n; i++)
+   {
+      Tonemap(&rgb[i * 3], &rgba[i * 4]);
+      rgba[i * 4 + 3] = 255;
+   }
+   s_pic = keep;
+}
+
 // 4x4 inverse (row major), Gauss-Jordan with partial pivoting
 static bool Invert4(const double* m, double* inv)
 {

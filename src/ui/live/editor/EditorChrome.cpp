@@ -18,6 +18,9 @@
 
 #include "parts/light.h" // Light States submenu (light state update)
 #include "core/VPApp.h" // Export 2D menu: application folder
+#include "renderer/Export2D.h" // Export 2D menu: color sample of the baked table
+#include "renderer/Sampler.h"
+#include "renderer/Texture.h"
 
 #include <atomic>
 #include <cstdlib>
@@ -83,9 +86,33 @@ struct ScreenSetup
    float zoom = 1.f, moveX = 0.f, moveY = 0.f;
    float viewerZ = 70.f; // viewer height (cm): higher = flatter view, longer table
    float tilt = 0.f;     // screen inclination (VPX setting ScreenInclination, degrees): the table seen more raised or lowered
+   float stretchX = 1.f, stretchY = 1.f; // view only stretch of the table width / height (the table's real sizes never change)
+   float brightness = 1.f; // VPX camera exposure (TableOverride Exposure), also the brightness of the 2D export
+   float contrast = 1.f, saturation = 1.f; // 2D export only (VPX has no such settings): regolazioni_2d.json
    Area backglass { true, 0.3f, 0.f, 0.4f, 0.13f };
    Area score { false, 0.25f, 0.02f, 0.5f, 0.08f };
 };
+
+static bool SameArea(const Area& a, const Area& b) { return a.on == b.on && a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h; }
+static bool SameSetup(const ScreenSetup& a, const ScreenSetup& b)
+{
+   return a.device == b.device && a.width == b.width && a.height == b.height && a.band == b.band && a.zoom == b.zoom && a.moveX == b.moveX && a.moveY == b.moveY
+      && a.viewerZ == b.viewerZ && a.tilt == b.tilt && a.stretchX == b.stretchX && a.stretchY == b.stretchY && a.brightness == b.brightness && a.contrast == b.contrast
+      && a.saturation == b.saturation && SameArea(a.backglass, b.backglass) && SameArea(a.score, b.score);
+}
+
+// Standard front 2D view (Reset): no tilt, no stretch, neutral colors, the whole table from the bottom edge to the top of
+// the screen, the backglass top center over the table; the viewer height, zoom and move are then set by the fit.
+// The screen (device and size) is kept: it is not a view setting.
+static ScreenSetup StandardSetup(const ScreenSetup& current)
+{
+   ScreenSetup ss;
+   ss.device = current.device;
+   ss.width = current.width;
+   ss.height = current.height;
+   ss.band = 0.f;
+   return ss;
+}
 
 static std::filesystem::path WorkFolder(const std::filesystem::path& tablePath) { return tablePath.parent_path() / (tablePath.stem().string() + "_2d_lavoro"); }
 
@@ -107,6 +134,11 @@ static ScreenSetup LoadScreen(const std::filesystem::path& tablePath)
       ss.moveY = clamp(j.value("sposta_y", 0.f), -0.5f, 0.5f);
       ss.viewerZ = clamp(j.value("altezza_occhio", 70.f), 30.f, 150.f);
       ss.tilt = clamp(j.value("inclinazione", 0.f), -30.f, 30.f);
+      ss.stretchX = clamp(j.value("larghezza_vista", 1.f), 0.5f, 1.5f);
+      ss.stretchY = clamp(j.value("altezza_vista", 1.f), 0.5f, 1.5f);
+      ss.brightness = clamp(j.value("luminosita", 1.f), 0.2f, 2.f);
+      ss.contrast = clamp(j.value("contrasto", 1.f), 0.5f, 2.f);
+      ss.saturation = clamp(j.value("saturazione", 1.f), 0.f, 2.f);
       auto area = [&](const char* key, Area& a)
       {
          if (!j.contains(key))
@@ -137,9 +169,17 @@ static void SaveScreen(const std::filesystem::path& tablePath, const ScreenSetup
    std::filesystem::create_directories(WorkFolder(tablePath), ec);
    auto area = [](const Area& a) { return nlohmann::json { { "attivo", a.on }, { "x", a.x }, { "y", a.y }, { "w", a.w }, { "h", a.h } }; };
    const nlohmann::json j = { { "formato_versione", 2 }, { "dispositivo", ss.device }, { "larghezza", ss.width }, { "altezza", ss.height }, { "fascia", ss.band },
-      { "zoom", ss.zoom }, { "sposta_x", ss.moveX }, { "sposta_y", ss.moveY }, { "altezza_occhio", ss.viewerZ }, { "inclinazione", ss.tilt }, { "backglass", area(ss.backglass) }, { "punteggio", area(ss.score) } };
-   std::ofstream f(WorkFolder(tablePath) / "schermo_2d.json", std::ios::trunc);
-   f << j.dump(2) << "\n";
+      { "zoom", ss.zoom }, { "sposta_x", ss.moveX }, { "sposta_y", ss.moveY }, { "altezza_occhio", ss.viewerZ }, { "inclinazione", ss.tilt },
+      { "larghezza_vista", ss.stretchX }, { "altezza_vista", ss.stretchY }, { "luminosita", ss.brightness }, { "contrasto", ss.contrast }, { "saturazione", ss.saturation },
+      { "backglass", area(ss.backglass) }, { "punteggio", area(ss.score) } };
+   {
+      std::ofstream f(WorkFolder(tablePath) / "schermo_2d.json", std::ios::trunc);
+      f << j.dump(2) << "\n";
+   }
+   // Picture settings read by the final export step (same file the export writes with its defaults)
+   const nlohmann::json pic = { { "luminosita", ss.brightness }, { "contrasto", ss.contrast }, { "saturazione", ss.saturation }, { "tonemap", "agx" } };
+   std::ofstream f(WorkFolder(tablePath) / "regolazioni_2d.json", std::ios::trunc);
+   f << pic.dump(2) << "\n";
 }
 
 // Size of the baked images (the screen, down to MAX_BAKE on the longest side) and of the VPX window that bakes them (half: AA x2)
@@ -190,9 +230,8 @@ static void IniSet(vector<string>& lines, const string& section, const string& k
 }
 
 // Export profile of this table: the shared profile + the Screen & Framing values. 'preview' = bigger window to look at
-static std::filesystem::path WriteProfile(const std::filesystem::path& tablePath, const std::filesystem::path& templ, bool preview)
+static std::filesystem::path WriteProfile(const std::filesystem::path& tablePath, const ScreenSetup& ss, const std::filesystem::path& templ, bool preview)
 {
-   const ScreenSetup ss = LoadScreen(tablePath);
    vector<string> lines;
    {
       std::ifstream f(templ);
@@ -227,6 +266,12 @@ static std::filesystem::path WriteProfile(const std::filesystem::path& tablePath
    IniSet(lines, "Player", "Play2DMode", "0");
    IniSet(lines, "Player", "ScreenPlayerZ", num(ss.viewerZ));
    IniSet(lines, "Player", "ScreenInclination", num(ss.tilt));
+   IniSet(lines, "Player", "Export2DStretchX", num(ss.stretchX));
+   IniSet(lines, "Player", "Export2DStretchY", num(ss.stretchY));
+   // Brightness: VPX camera exposure, applied after the scene (tonemap pass) so the baked HDR colors do not include it:
+   // only the preview uses it, the export applies the same brightness itself (with the AgX tonemapper, as here)
+   IniSet(lines, "TableOverride", "Exposure", num(preview ? ss.brightness : 1.f));
+   IniSet(lines, "TableOverride", "ToneMapper", "1");
    auto area = [&](const string& section, const string& prefix, const Area& a)
    {
       IniSet(lines, section, prefix + "Output", a.on ? "2" : "0");
@@ -251,7 +296,17 @@ static bool s_showScreen = false;
 static string s_panelRequest; // step asked by the panel ('anteprima' or 'misura'): EditorChrome saves the table, then launches it
 static std::atomic<bool> s_measureDone { false };
 static std::filesystem::path s_screenTable;
-static ScreenSetup s_ss;
+static ScreenSetup s_ss;      // values on screen (applied at once to the drawing, the preview and the fit)
+static ScreenSetup s_saved;   // values saved with "Save preferences" (the bake steps use these)
+static bool s_saveAfterFit = false; // first opening or reset: the fitted standard view is saved by itself
+
+// Values used by a step: the ones on screen for the panel steps (preview, fit), the saved ones for the bake steps
+static ScreenSetup SetupForStep(const std::filesystem::path& tablePath, const string& step)
+{
+   if ((step == "anteprima" || step == "misura") && tablePath == s_screenTable)
+      return s_ss;
+   return LoadScreen(tablePath);
+}
 
 // Percent slider on a 0..1 (or -0.5..0.5) value
 static bool SliderPct(const char* label, float* v, float minPct, float maxPct, const char* fmt = "%.0f %%")
@@ -331,6 +386,54 @@ static void DrawLayout(const ScreenSetup& ss)
    ImGui::Dummy(ImVec2(boxW, boxH));
 }
 
+// Color sample: the baked static table (Export 2D > Bake static table) with brightness, contrast and saturation, as the
+// export makes them. Shown at once when a slider moves (small image, made again on each change)
+static void ColorSample(const std::filesystem::path& tablePath, const ScreenSetup& ss)
+{
+   static std::filesystem::path loadedFrom;
+   static std::filesystem::file_time_type loadedTime;
+   static std::vector<float> hdr;
+   static int w = 0, h = 0;
+   static std::shared_ptr<Sampler> sampler;
+   static float lastB = -1.f, lastC = -1.f, lastS = -1.f;
+   const std::filesystem::path work = WorkFolder(tablePath);
+   std::error_code ec;
+   const auto t = std::filesystem::last_write_time(work / "fondo_colore.bin", ec);
+   if (ec)
+   {
+      ImGui::TextDisabled("Color sample: after Export 2D > Bake static table.");
+      sampler.reset();
+      loadedFrom.clear();
+      return;
+   }
+   if (loadedFrom != work || loadedTime != t)
+   {
+      loadedFrom = work;
+      loadedTime = t;
+      Export2D::LoadColorSample(work, 220, hdr, w, h);
+      sampler.reset();
+   }
+   if (hdr.empty() || !g_pplayer)
+      return;
+   if (!sampler || lastB != ss.brightness || lastC != ss.contrast || lastS != ss.saturation)
+   {
+      std::vector<uint8_t> rgba;
+      Export2D::TonemapColorSample(hdr, ss.brightness, ss.contrast, ss.saturation, rgba);
+      auto tex = BaseTexture::Create(w, h, BaseTexture::SRGBA);
+      if (!tex)
+         return;
+      memcpy(tex->data(), rgba.data(), rgba.size());
+      sampler = std::make_shared<Sampler>(g_pplayer->m_renderer->m_renderDevice, "Export2DColorSample"s, tex, false);
+      lastB = ss.brightness;
+      lastC = ss.contrast;
+      lastS = ss.saturation;
+   }
+   const float dispH = 260.f * ImGui::GetIO().FontGlobalScale;
+   const float dispW = dispH * (float)w / (float)std::max(1, h);
+   ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.f, (ImGui::GetContentRegionAvail().x - dispW) * 0.5f));
+   ImGui::Image(ImTextureRef(sampler), ImVec2(dispW, dispH));
+}
+
 static void RenderScreenPanel(PinTable* table)
 {
    static const bool openAtStart = [] { s_showScreen = std::getenv("VPX_EXPORT2D_PANNELLO") != nullptr; return true; }(); // test: panel open at start
@@ -364,6 +467,8 @@ static void RenderScreenPanel(PinTable* table)
    {
       autoFit = !std::filesystem::exists(WorkFolder(tablePath) / "schermo_2d.json"); // first time: fit the table to the default screen
       s_ss = LoadScreen(tablePath);
+      s_saved = s_ss;
+      s_saveAfterFit = autoFit;
       s_screenTable = tablePath;
    }
    ScreenSetup& ss = s_ss;
@@ -385,8 +490,14 @@ static void RenderScreenPanel(PinTable* table)
          else
             ss.backglass = { ss.backglass.on, 0.3f, 0.f, 0.4f, 0.13f };
          changed = true;
+         if (s_saveAfterFit)
+         {
+            SaveScreen(tablePath, ss);
+            s_saved = ss;
+         }
       }
       catch (const std::exception&) { }
+      s_saveAfterFit = false;
    }
    ImGui::TextWrapped("Choose the screen the game will run on, then place the table and the backglass. These are starting values: you can change all of them.");
 
@@ -438,8 +549,8 @@ static void RenderScreenPanel(PinTable* table)
    changed |= SliderPct("Band height", &ss.band, 0.f, 40.f, "%.0f %% of the screen");
    ImGui::TextDisabled("0 %% = the table takes the whole height. Fit keeps this space.");
 
-   ImGui::SeparatorText("3. Table");
-   ImGui::TextWrapped("Never stretched. \"Fit the table to the screen\" makes it fill the width, from the bottom edge up to the band. Zoom and move it to change that.");
+   ImGui::SeparatorText("3. Table view");
+   ImGui::TextWrapped("\"Fit the table to the screen\" makes it fill the width, from the bottom edge up to the band, without stretching it. These settings change only the view: the real sizes of the table and its parts never change.");
    changed |= ImGui::SliderFloat("Viewer height", &ss.viewerZ, 30.f, 150.f, "%.0f cm (higher = flatter, longer table)", ImGuiSliderFlags_AlwaysClamp);
    changed |= ImGui::SliderFloat("Table tilt", &ss.tilt, -30.f, 30.f, "%.0f degrees", ImGuiSliderFlags_AlwaysClamp);
    if (ImGui::IsItemHovered())
@@ -447,21 +558,44 @@ static void RenderScreenPanel(PinTable* table)
    changed |= SliderPct("Zoom", &ss.zoom, 50.f, 150.f);
    changed |= SliderPct("Move left / right", &ss.moveX, -25.f, 25.f, "%+.0f %%");
    changed |= SliderPct("Move down / up", &ss.moveY, -25.f, 25.f, "%+.0f %%");
-   if (ImGui::Button("Reset table framing"))
-   {
-      ss.zoom = 1.f;
-      ss.moveX = ss.moveY = 0.f;
-      ss.viewerZ = 70.f;
-      ss.tilt = 0.f;
-      changed = true;
-   }
+   changed |= SliderPct("Width", &ss.stretchX, 70.f, 130.f, "%.0f %% (100 = not stretched)");
+   if (ImGui::IsItemHovered())
+      ImGui::SetTooltip("Stretches the table on screen to the left and right, around its center.\nView only: round parts become a little oval.");
+   changed |= SliderPct("Height", &ss.stretchY, 70.f, 130.f, "%.0f %% (100 = not stretched)");
+   if (ImGui::IsItemHovered())
+      ImGui::SetTooltip("Stretches the table on screen upwards, from its bottom edge (the flippers stay in place).\nView only: round parts become a little oval.");
 
    ImGui::SeparatorText("4. Backglass (video / image)");
    ImGui::TextWrapped("In the band, or over the top of the table when there is no band.");
    changed |= AreaControls("bg", ss.backglass, "Show the backglass", ss.band);
+   {
+      // The backglass shows the table's PUP videos (folder 'pupvideos') or its B2S image ('<table>.directb2s'), next to the table
+      std::error_code ec;
+      const std::filesystem::path dir = tablePath.parent_path();
+      if (ss.backglass.on && !std::filesystem::exists(dir / "pupvideos", ec) && !std::filesystem::exists(dir / (tablePath.stem().string() + ".directb2s"), ec))
+      {
+         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.f, 0.75f, 0.3f, 1.f));
+         ImGui::TextWrapped("No backglass videos (folder \"pupvideos\") or image (\".directb2s\" file) next to this table: the backglass stays empty. Keep them in the same folder as the table.");
+         ImGui::PopStyleColor();
+      }
+   }
 
    ImGui::SeparatorText("5. Score display (optional)");
    changed |= AreaControls("score", ss.score, "Show the score display", ss.band);
+   ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+   ImGui::TextWrapped("Only for tables that send a score display (DMD or alphanumeric). Tables that draw the score on the playfield leave it empty.");
+   ImGui::PopStyleColor();
+
+   ImGui::SeparatorText("6. Colors");
+   changed |= SliderPct("Brightness", &ss.brightness, 20.f, 200.f);
+   if (ImGui::IsItemHovered())
+      ImGui::SetTooltip("VPX camera exposure: seen in the preview and in the 2D export.");
+   changed |= SliderPct("Contrast", &ss.contrast, 50.f, 200.f);
+   changed |= SliderPct("Saturation", &ss.saturation, 0.f, 200.f);
+   ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+   ImGui::TextWrapped("Contrast and saturation are not VPX settings: they are applied to the 2D export only (not in the preview). The sample below shows them.");
+   ImGui::PopStyleColor();
+   ColorSample(tablePath, ss);
 
    ImGui::SeparatorText("Layout");
    DrawLayout(ss);
@@ -470,20 +604,51 @@ static void RenderScreenPanel(PinTable* table)
    const bool canRun = !s_running && s_pending.empty();
    ImGui::BeginDisabled(!canRun);
    if (ImGui::Button(ICON_LC_PLAY " Preview in VPX (play)"))
+      s_panelRequest = "anteprima";
+   ImGui::EndDisabled();
+   ImGui::TextWrapped("The preview opens the table in a separate window with these settings (saved or not). Close it with Esc, then Quit.");
+
+   ImGui::SeparatorText("Preferences");
+   const bool unsaved = !SameSetup(ss, s_saved);
+   ImGui::BeginDisabled(!unsaved);
+   if (ImGui::Button(ICON_LC_SAVE " Save preferences"))
    {
       SaveScreen(tablePath, ss);
-      s_panelRequest = "anteprima";
+      s_saved = ss;
    }
    ImGui::EndDisabled();
-   ImGui::TextWrapped("The preview opens the table in a separate window with this screen. Close it with Esc, then Quit.");
-   ImGui::TextWrapped("After changing the screen or the framing, bake again with Export 2D > Bake all steps.");
+   ImGui::SameLine();
+   if (unsaved)
+      ImGui::TextColored(ImVec4(1.f, 0.75f, 0.3f, 1.f), "Changes not saved");
+   else
+      ImGui::TextDisabled("Saved: they come back when the editor is opened again");
+   ImGui::BeginDisabled(!canRunPanel);
+   if (ImGui::Button(ICON_LC_UNDO_2 " Reset to the standard front 2D view..."))
+      ImGui::OpenPopup("Reset the view?");
+   ImGui::EndDisabled();
+   if (ImGui::BeginPopupModal("Reset the view?", nullptr, ImGuiWindowFlags_AlwaysAutoResize))
+   {
+      ImGui::TextUnformatted("All the view settings go back to the standard front 2D view:\nno tilt, no stretch, neutral colors, the whole table fitted to the screen,\nbackglass top center. The screen (device) is kept.\n\nThe table, its parts and the baked files are not changed.");
+      if (ImGui::Button("Reset", ImVec2(120.f, 0.f)))
+      {
+         ss = StandardSetup(ss);
+         s_saveAfterFit = true; // saved once the fit is done
+         autoFit = true;
+         changed = true;
+         ImGui::CloseCurrentPopup();
+      }
+      ImGui::SameLine();
+      if (ImGui::Button("Cancel", ImVec2(120.f, 0.f)))
+         ImGui::CloseCurrentPopup();
+      ImGui::EndPopup();
+   }
+   ImGui::TextWrapped("The bake steps (Export 2D menu) use the saved preferences. After saving new ones, bake again with Export 2D > Bake all steps.");
    {
       std::lock_guard lock(s_mutex);
       if (!s_status.empty())
          ImGui::TextDisabled("%s", s_status.c_str());
    }
-   if (changed || autoFit)
-      SaveScreen(tablePath, ss);
+   (void)changed;
    if (autoFit && canRunPanel)
       s_panelRequest = "misura";
    ImGui::End();
@@ -503,7 +668,8 @@ static void Launch(const std::filesystem::path& tablePath, const string& step)
    std::filesystem::create_directories(work, ec);
    const std::filesystem::path log = work / ("vpx_" + step + ".log");
    const bool preview = step == "anteprima";
-   const std::filesystem::path profile = WriteProfile(tablePath, prefs / "cabinet.ini", preview);
+   const ScreenSetup setup = SetupForStep(tablePath, step);
+   const std::filesystem::path profile = WriteProfile(tablePath, setup, prefs / "cabinet.ini", preview);
    if (step == "misura")
    {
       std::error_code ec2;
@@ -513,7 +679,7 @@ static void Launch(const std::filesystem::path& tablePath, const string& step)
    if (step == "misura")
    {
       std::ostringstream o;
-      o << "VPX_EXPORT2D_FASCIA=" << LoadScreen(tablePath).band << " ";
+      o << "VPX_EXPORT2D_FASCIA=" << setup.band << " ";
       fitEnv = o.str();
    }
    const string env = preview ? ""s : fitEnv + "VPX_EXPORT2D=" + Quote(work) + " VPX_EXPORT2D_PASSO=" + step + " timeout 1800 ";

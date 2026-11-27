@@ -173,6 +173,8 @@ PropFloat(Player, PlayfieldTopBand, "Playfield Top Band"s, "Part of the playfiel
 PropFloat(Player, Export2DZoom, "Table Zoom"s, "Export2D framing: extra zoom of the table area on top of the automatic fit (1 = fit, below 1 smaller, above 1 bigger)"s, 0.5f, 2.f, 1.f);
 PropFloat(Player, Export2DOffsetX, "Table Move X"s, "Export2D framing: horizontal move of the table, part of the table area width (positive = right)"s, -0.5f, 0.5f, 0.f);
 PropFloat(Player, Export2DOffsetY, "Table Move Y"s, "Export2D framing: vertical move of the table, part of the table area height (positive = up)"s, -0.5f, 0.5f, 0.f);
+PropFloat(Player, Export2DStretchX, "Table Width"s, "Export2D framing: view only stretch of the table width on screen (1 = no stretch); the real sizes of the table do not change"s, 0.5f, 1.5f, 1.f);
+PropFloat(Player, Export2DStretchY, "Table Height"s, "Export2D framing: view only stretch of the table height on screen, from the bottom edge of the table area (1 = no stretch)"s, 0.5f, 1.5f, 1.f);
 
 // Aliasing & sharpening
 PropFloatStepped(Player, AAFactor, "Full Scene Anti Aliasing"s,

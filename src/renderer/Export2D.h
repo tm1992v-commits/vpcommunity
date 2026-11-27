@@ -6,6 +6,8 @@
 #pragma once
 
 #include <filesystem>
+#include <vector>
+#include <cstdint>
 
 class RenderDevice;
 class RenderTarget;
@@ -34,4 +36,9 @@ namespace Export2D
    bool SkipPart(class IEditable* part);       // True for the parts not drawn while baking a sprite
    void BeforeRender();                        // Logic thread, start of the playfield view render: applies the job state
    void AfterDynamics(RenderDevice* rd, RenderTarget* backBuffer); // Logic thread, after the dynamic parts: schedules the readback
+
+   // Color sample for the editor (Screen & Framing panel): the baked static table of a work folder, reduced to
+   // maxSide pixels (linear HDR rgb, top row first), then turned to 8 bits RGBA with the picture settings of the export
+   bool LoadColorSample(const std::filesystem::path& workFolder, int maxSide, std::vector<float>& rgb, int& width, int& height);
+   void TonemapColorSample(const std::vector<float>& rgb, float brightness, float contrast, float saturation, std::vector<uint8_t>& rgba);
 }
