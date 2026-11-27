@@ -129,9 +129,14 @@ static void ProjectBall(const ModelViewProj& mvp, const vec3& p, float r, float&
    rx = fabsf(e.x - c.x);
 }
 static constexpr int PATCH = 128;
+// The GPU reads a texture update straight from the texture memory (no copy) while the next frame is already being
+// prepared: rewriting the same memory every frame showed, at high speed, the patch of the NEXT ball position over the
+// current one (ball visible where it should be hidden). Each ball has a ring of patches, one per frame in flight
+constexpr int COVER_RING = 4;
+static unsigned int s_coverFrame = 0;
 struct Cover
 {
-   std::shared_ptr<BaseTexture> tex;
+   std::shared_ptr<BaseTexture> tex[COVER_RING];
    vector<uint8_t> pixels;
 };
 static vector<Cover> s_covers; // one per ball (draws are recorded, so each ball needs its own texture)
@@ -235,8 +240,9 @@ bool IsReady(PinTable* table)
 void Release()
 {
    for (Cover& c : s_covers)
-      if (c.tex && g_pplayer && g_pplayer->m_renderer)
-         g_pplayer->m_renderer->m_renderDevice->m_texMan.UnloadTexture(c.tex.get());
+      for (auto& t : c.tex)
+         if (t && g_pplayer && g_pplayer->m_renderer)
+            g_pplayer->m_renderer->m_renderDevice->m_texMan.UnloadTexture(t.get());
    s_covers.clear();
    s_dist.clear();
    s_fondoCpu = nullptr;
@@ -321,10 +327,12 @@ static void DrawBallCover(RenderDevice* rd, const ModelViewProj& mvp, Ball* ball
    if (s_covers.size() <= idx)
       s_covers.resize(idx + 1);
    Cover& cv = s_covers[idx];
-   if (!cv.tex)
-   {
-      cv.tex = BaseTexture::Create(PATCH, PATCH, BaseTexture::SRGBA);
+   std::shared_ptr<BaseTexture>& tex = cv.tex[s_coverFrame % COVER_RING];
+   if (cv.pixels.empty())
       cv.pixels.assign((size_t)PATCH * PATCH * 4, 0);
+   if (!tex)
+   {
+      tex = BaseTexture::Create(PATCH, PATCH, BaseTexture::SRGBA);
    }
    const float rc = r * 1.12f; // the ball image has a soft edge a bit outside the radius: covered too (no thin ring)
    const float oc[3] = { p.x - s_cam[0], p.y - s_cam[1], p.z - s_cam[2] };
@@ -380,10 +388,10 @@ static void DrawBallCover(RenderDevice* rd, const ModelViewProj& mvp, Ball* ball
          memcpy(o, fondo + ((size_t)(y0 + y) * W + (x0 + x)) * 4, 3);
          o[3] = cov ? 255 : 0;
       }
-   BaseTexture::Update(cv.tex, PATCH, PATCH, BaseTexture::SRGBA, cv.pixels.data());
-   rd->m_texMan.SetDirty(cv.tex.get());
+   BaseTexture::Update(tex, PATCH, PATCH, BaseTexture::SRGBA, cv.pixels.data());
+   rd->m_texMan.SetDirty(tex.get());
    Layer l;
-   l.sampler = rd->m_texMan.LoadTexture(cv.tex.get(), true);
+   l.sampler = rd->m_texMan.LoadTexture(tex.get(), true);
    DrawQuad(rd, l, (float)x0 / (float)W * 2.f - 1.f, 1.f - (float)(y0 + h) / (float)H * 2.f, (float)(x0 + w) / (float)W * 2.f - 1.f, 1.f - (float)y0 / (float)H * 2.f,
       0.f, 0.f, (float)w / (float)PATCH, (float)h / (float)PATCH);
 }
@@ -653,6 +661,14 @@ void TestGrid()
       for (Ball* b : g_pplayer->m_vball)
          s_rec << s_frame << ' ' << (size_t)b << ' ' << b->GetPosition().x << ' ' << b->GetPosition().y << ' ' << b->GetPosition().z << '\n';
       s_rec.flush();
+      // PLAY2D_CATTURE=folder too: a screenshot every 2 frames while the launched ball moves (60 of them)
+      static int s_shots = 0;
+      if (const char* const dir = std::getenv("PLAY2D_CATTURE"); dir && s_launched && s_frame % 2 == 0 && s_shots < 60)
+      {
+         char name[32];
+         snprintf(name, sizeof(name), "m%03d_%04d.png", s_shots++, s_frame);
+         g_pplayer->m_renderer->m_renderDevice->CaptureScreenshot({ g_pplayer->m_playfieldWnd }, { std::filesystem::path(dir) / name }, [](bool) { }, 1);
+      }
    }
    // PLAY2D_RIPRODUCI=file (x y z per line) + PLAY2D_CATTURE=folder: one ball held at each position in turn, a screenshot
    // of each (same images in 3D and in 2D, to compare a recorded launch frame by frame); the app closes at the end
@@ -762,6 +778,7 @@ void Render(RenderView* view, bool runGameLogic)
    {
       // Exact cover: each ball, then the patch of the table that is in front of it
       size_t n = 0;
+      s_coverFrame++;
       for (Ball* ball : g_pplayer->m_vball)
          if (ball->m_d.m_visible)
          {
