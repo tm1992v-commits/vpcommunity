@@ -105,7 +105,7 @@ static ScreenSetup LoadScreen(const std::filesystem::path& tablePath)
       ss.zoom = clamp(j.value("zoom", 1.f), 0.5f, 2.f);
       ss.moveX = clamp(j.value("sposta_x", 0.f), -0.5f, 0.5f);
       ss.moveY = clamp(j.value("sposta_y", 0.f), -0.5f, 0.5f);
-      ss.viewerZ = clamp(j.value("altezza_occhio", 70.f), 30.f, 400.f);
+      ss.viewerZ = clamp(j.value("altezza_occhio", 70.f), 30.f, 150.f);
       ss.tilt = clamp(j.value("inclinazione", 0.f), -30.f, 30.f);
       auto area = [&](const char* key, Area& a)
       {
@@ -367,7 +367,7 @@ static void RenderScreenPanel(PinTable* table)
          ss.zoom = clamp(j.value("zoom", 1.f), 0.5f, 2.f);
          ss.moveX = clamp(j.value("sposta_x", 0.f), -0.5f, 0.5f);
          ss.moveY = clamp(j.value("sposta_y", 0.f), -0.5f, 0.5f);
-         ss.viewerZ = clamp(j.value("altezza_occhio", ss.viewerZ), 30.f, 400.f);
+         ss.viewerZ = clamp(j.value("altezza_occhio", ss.viewerZ), 30.f, 150.f);
          // Backglass: the whole band, or top center over the table when the table takes the whole height
          if (ss.band > 0.f)
             ss.backglass = { ss.backglass.on, 0.f, 0.f, 1.f, ss.band };
@@ -429,7 +429,7 @@ static void RenderScreenPanel(PinTable* table)
 
    ImGui::SeparatorText("3. Table");
    ImGui::TextWrapped("Never stretched. \"Fit the table to the screen\" makes it fill the width, from the bottom edge up to the band. Zoom and move it to change that.");
-   changed |= ImGui::SliderFloat("Viewer height", &ss.viewerZ, 30.f, 400.f, "%.0f cm (higher = flatter, longer table)", ImGuiSliderFlags_AlwaysClamp);
+   changed |= ImGui::SliderFloat("Viewer height", &ss.viewerZ, 30.f, 150.f, "%.0f cm (higher = flatter, longer table)", ImGuiSliderFlags_AlwaysClamp);
    changed |= ImGui::SliderFloat("Table tilt", &ss.tilt, -30.f, 30.f, "%.0f degrees", ImGuiSliderFlags_AlwaysClamp);
    if (ImGui::IsItemHovered())
       ImGui::SetTooltip("VPX screen inclination: the table seen more raised or more lowered.\nAfter changing it, press \"Fit the table to the screen\" again.");

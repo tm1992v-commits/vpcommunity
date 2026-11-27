@@ -1595,7 +1595,7 @@ bool SkipPart(IEditable* part) { return s_onlyPart != nullptr && std::find(s_dra
 // Step 'misura' (Export 2D > Screen & Framing > Fit): the playfield fills the screen width, its bottom on the bottom edge
 // and its top right under the wanted band (0 = the table takes the whole height, the backglass goes over its top). The
 // viewer height is searched for that: higher = flatter and longer table. When even the flattest view leaves space, it
-// becomes the band; when the most 3D view (70 cm) is already too long, the table fills the height (bars on the sides).
+// becomes the band; when the most 3D view (30 cm) is still too long, the table fills the height (bars on the sides).
 static void Measure()
 {
    PinTable* const t = g_pplayer->m_ptable;
@@ -1606,6 +1606,27 @@ static void Measure()
    if (const char* const v = std::getenv("VPX_EXPORT2D_FASCIA"); v && *v)
       wantedBand = clamp((float)atof(v), 0.f, 0.4f);
    vec3 playerPos(st.GetPlayer_ScreenPlayerX(), st.GetPlayer_ScreenPlayerY(), st.GetPlayer_ScreenPlayerZ());
+   // Raised parts over the playfield (ramps, walls, toys at the back): they make the top of the table on screen.
+   // Big primitives (wider than 60% of the table: cabinet, hood, side rails) are left out
+   vector<Vertex3Ds> raised;
+   for (IEditable* part : t->GetParts())
+   {
+      vector<Vertex3Ds> b;
+      part->GetBoundingVertices(b, nullptr);
+      if (b.empty())
+         continue;
+      float bx0 = 1e9f, bx1 = -1e9f;
+      for (const Vertex3Ds& v : b)
+      {
+         bx0 = std::min(bx0, v.x);
+         bx1 = std::max(bx1, v.x);
+      }
+      if (part->GetItemType() == eItemPrimitive && bx1 - bx0 > 0.6f * (t->m_right - t->m_left))
+         continue;
+      for (const Vertex3Ds& v : b)
+         if (v.x >= t->m_left && v.x <= t->m_right && v.y >= t->m_top && v.y <= t->m_bottom && v.z >= 0.f && v.z < 400.f)
+            raised.push_back(v);
+   }
    // Playfield rectangle on screen, in clip space of the table area under a band (same layout as RenderView)
    auto bounds = [&](float band, float& x0, float& x1, float& y0, float& y1)
    {
@@ -1625,6 +1646,22 @@ static void Measure()
          y0 = std::min(y0, p.y);
          y1 = std::max(y1, p.y);
       }
+      // Only the top (sides and bottom stay the playfield edges): 95th percentile of the raised parts, so a few tall
+      // pieces (invisible walls, light bars, posts of the cabinet) do not leave the cabinet visible above the table
+      vector<float> ys;
+      ys.reserve(raised.size());
+      for (const Vertex3Ds& v : raised)
+      {
+         Vertex3Ds p = v;
+         mvp.GetModelViewProj(0).MultiplyVector(p);
+         ys.push_back(p.y);
+      }
+      if (!ys.empty())
+      {
+         const size_t k = (ys.size() * 97) / 100;
+         std::nth_element(ys.begin(), ys.begin() + (ptrdiff_t)std::min(k, ys.size() - 1), ys.end());
+         y1 = std::max(y1, ys[std::min(k, ys.size() - 1)]);
+      }
    };
    // Free space left in the table area when the table fills the width (negative: the table is taller than the area)
    auto spare = [&](float band)
@@ -1633,7 +1670,8 @@ static void Measure()
       bounds(band, x0, x1, y0, y1);
       return (1.f - band) * (1.f - (y1 - y0) / (x1 - x0));
    };
-   constexpr float Z_MIN = 70.f, Z_MAX = 400.f;
+   // Viewer height: lower = more 3D and shorter table (wide screens), higher = flatter and longer table (tall screens)
+   constexpr float Z_MIN = 30.f, Z_MAX = 150.f; // beyond ~2.5 m VPX shows the sky
    playerPos.z = Z_MIN;
    if (spare(wantedBand) > 0.f)
    {
