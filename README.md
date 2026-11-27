@@ -27,10 +27,29 @@ Anthropic)**. Some things work, some are half done, some are only ideas. Doing a
 decided to publish the work instead of keeping it on one computer. **We are looking for people who want to help, even
 with a small piece.** See [What we are looking for](#what-we-are-looking-for).
 
+### Who is behind it, and why we publish a ready-to-run build
+
+The person behind VPCommunity is a pinball fan and independent creator, not a professional C++ developer. The idea is
+to **combine AI with real knowledge of pinball and of what the community needs**, and turn that into free tools that
+people can actually use. The AI wrote most of the code; the ideas, the choices, the tests on real tables and devices
+and the responsibility for what is published are human. We say this openly because we think it matters.
+
+**A personal opinion on AI.** Many people in the community are against the use of AI, and I respect that. My
+opinion is different, and I want it to be visible: I think using AI to **fill what is missing and improve what already
+exists** is a positive thing, when it is done openly, by people who know the subject and take responsibility for the
+result. I don't know what others think, and I am happy to discuss it.
+*— TheMelooh*
+
+That is also why the [Releases](../../releases) contain a **ready-to-run Linux x86_64 build of this fork**, compiled
+by us. Official VPX already publishes Linux builds of its own versions, but the Export 2D / Play2D tools and the
+LiveEdit changes of this fork did not exist anywhere as a program: only as source code. Building VPX takes hours and
+many dependencies, and most players and table authors will never do it. With the build, anyone can try the 2D
+export in a few minutes, tell us what breaks, and decide whether the idea is worth improving.
+
 ## What is in this fork (real status)
 
 Base: VPX **10.9.0**, upstream commit [`5779a6f`](https://github.com/vpinball/vpinball/commit/5779a6f216b9ba3ed7bb87b04d7b17aa36e68544)
-(23 Nov 2026). Our changes: about 30 commits, about 4,400 added lines, all in files under GPLv3+.
+(23 Nov 2026). Our changes: 35 commits, about 5,300 added lines (code and documents).
 
 | Feature | Where | Status |
 |---|---|---|
@@ -115,7 +134,10 @@ the Android package of this exact version was not rebuilt.
 
 - Visual Pinball X is **not** entirely GPL: see [LICENSE](LICENSE). Files whose first line is `// license:GPLv3+` are
   GPLv3 or later; other files remain under the older VPX license, which **forbids commercial use**.
-- **All VPCommunity changes are GPL-3.0-or-later** (every file we touched or added starts with `// license:GPLv3+`).
+- **All VPCommunity changes are GPL-3.0-or-later.** Every C++ file we added, and every one we changed, starts with
+  `// license:GPLv3+`, with one exception: `src/core/Settings_properties.inl` (a list of settings with no license
+  line, included by the code), where we only added the Export 2D settings. Like the rest of that file, those lines
+  follow the license of official VPX.
 - Third-party libraries keep their own licenses: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 - Because of the older VPX license, **builds of this fork must not be sold or used commercially**, exactly like
   official VPX.
