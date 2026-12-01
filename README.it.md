@@ -1,3 +1,5 @@
+> Questo è un breve riassunto in italiano. Il riferimento completo è [README.md](README.md) (inglese).
+
 # VPCommunity (italiano)
 
 **Un fork indipendente di [Visual Pinball X](https://github.com/vpinball/vpinball) che aggiunge l'esportazione

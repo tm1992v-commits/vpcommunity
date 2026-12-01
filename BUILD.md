@@ -84,10 +84,10 @@ RAM it needs swap and many hours. A faster route is the official GitHub Actions 
 
 ## Android (built once, older version)
 
-An APK of this branch (from commit `e9d1b19`, before the Screen & Framing panel) was built with the upstream Android
+An APK of an older state of this branch (before the Screen & Framing panel) was built with the upstream Android
 build (`platforms/android-arm64-v8a/external.sh`, then the Gradle project in `apps/android`) and tested on a
-Redmi Note 11. The current version was **not** rebuilt for Android. Follow the upstream instructions in
-[make/README.md](make/README.md) and [docs/Mobile.md](docs/Mobile.md).
+Redmi Note 11. The current version was **not** rebuilt for Android (see [ROADMAP.md](ROADMAP.md)). Follow the
+upstream instructions in [make/README.md](make/README.md) and [docs/Mobile.md](docs/Mobile.md).
 
 ## Windows, macOS, iOS
 

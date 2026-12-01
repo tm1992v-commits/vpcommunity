@@ -173,6 +173,7 @@ Not only C++ experts. Anyone who wants to help:
   bug reports and ideas.
 
 Good first tasks are listed in [ROADMAP.md](ROADMAP.md#good-first-tasks). How to contribute: [CONTRIBUTING.md](CONTRIBUTING.md).
+AI agents and maintainers: start from [AGENTS.md](AGENTS.md) and [docs/vpcommunity/project/](docs/vpcommunity/project/NEXT_SESSION.md).
 There is no pay, no funding and no company behind this: it is a community initiative.
 
 ## Known problems

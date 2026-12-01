@@ -19,11 +19,14 @@ No dates: this is a community project and things happen when someone has time.
 - **"Record" step** for parts animated by the table script: play (or run attract mode) while the exporter records
   every state of every part (visible, position, rotation, image), then bake each state. Where:
   `Export2D.cpp` (jobs, `TrackMovingPrimitives`, register) and `Play2D.cpp`.
+  *Partly present today:* `TrackMovingPrimitives()` only detects primitives that move during the baking and keeps
+  them out of the static layer; their states are not recorded or baked yet.
 - Targets, posts and toys made with primitives moved by the script (same "record" step).
 - Bumper skirt tilt toward the hit (now the skirt stays at rest).
 - Light groups (lights that always switch together baked as one image).
 - Screen shapes other than tall phones (now mostly tested with 9:20 and a 15% top band; 7" 480x800 tried once).
 - Export 2D menu on Windows (it uses `timeout` and POSIX shell commands).
+- Automated tests for Export2D and Play2D (none yet).
 
 ## Long term
 - Tested images for Raspberry Pi 4 / 5 and Orange Pi, with small vertical displays and compact cabinets.

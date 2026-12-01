@@ -1,0 +1,39 @@
+# Next session
+
+## Reading order (stop as soon as you have enough)
+1. `AGENTS.md` (repo root).
+2. This file, then [STATE.md](STATE.md).
+3. [DECISIONS.md](DECISIONS.md) before changing licenses, layout or docs structure.
+4. `ROADMAP.md`, `ARCHITECTURE.md` and `BUILD.md` only for the task you pick.
+5. Never open [history/](history/): only if the maintainer explicitly asks.
+
+## Open tasks (priority order, from ROADMAP.md)
+1. Automated tests for Export2D and Play2D (none yet; first idea: doctest for the asset register `registro.json`).
+2. Test the Screen & Framing panel with real clicks (Save preferences, Reset, Preview in VPX).
+3. Rebuild and test the current version for Android.
+4. Run `scripts/vpcommunity/raspberry/build_rpi.sh` on a Raspberry Pi and report FPS, keys, audio, memory.
+5. "Record" step for parts moved by the table script (extend `TrackMovingPrimitives`, `Export2D.cpp`, `Play2D.cpp`),
+   then targets/posts/toys made of script-moved primitives.
+6. Bumper skirt tilt, light groups, other screen shapes, Export 2D menu on Windows.
+7. Docs: translate Italian step names (keep old folders readable), step-by-step guide with pictures.
+
+Ask the maintainer before starting a new feature that is not in ROADMAP.md.
+
+## How to verify
+Follow [BUILD.md](../../../BUILD.md). Short form, Linux x86_64, path without spaces:
+```bash
+BUILD_TYPE=Release ./platforms/linux-x64/external.sh   # once
+cmake -DCMAKE_BUILD_TYPE=Release -B build
+cmake --build build -- -j"$(nproc)"
+cmake --build build --target vpx-test && (cd build && ./vpx-test --test-case-exclude="*[render]*")
+```
+Docs-only changes: check that every mentioned path exists and every markdown link resolves.
+
+## Session-end routine
+1. Update [STATE.md](STATE.md) (what works, what changed, known problems).
+2. Update [DECISIONS.md](DECISIONS.md) if a decision was added or changed.
+3. Update this file: tick done tasks, add new ones.
+4. Move finished items and old notes to `history/` (archive only, never read later by default).
+5. Commit with a clear English message and the trailers used in the repo (`Co-Authored-By`, `Signed-off-by`).
+   Do not push unless the maintainer asks.
+6. Report: files changed, tests run, problems, remaining work.
