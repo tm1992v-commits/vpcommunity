@@ -282,19 +282,23 @@ void Trigger::RenderRelease()
 
 // Ported at: VisualPinball.Unity/VisualPinball.Unity/VPT/Trigger/TriggerAnimationSystem.cs
 
+float Trigger::GetAnimLimit() const
+{
+   switch (m_d.m_shape)
+   {
+      case TriggerStar:   return m_d.m_radius * (float)(1.0 /  5.0);
+      case TriggerButton: return m_d.m_radius * (float)(1.0 / 10.0);
+      case TriggerWireC:  return 60.0f;
+      case TriggerWireD:  return 25.0f;
+      case TriggerInder:  return 25.0f;
+      default:            return 32.0f;
+   }
+}
+
 void Trigger::UpdateAnimation(const float diff_time_msec)
 {
    assert(m_renderer != nullptr);
-   float animLimit;
-   switch (m_d.m_shape)
-   {
-      case TriggerStar:   animLimit = m_d.m_radius * (float)(1.0 /  5.0); break;
-      case TriggerButton: animLimit = m_d.m_radius * (float)(1.0 / 10.0); break;
-      case TriggerWireC:  animLimit = 60.0f; break;
-      case TriggerWireD:  animLimit = 25.0f; break;
-      case TriggerInder:  animLimit = 25.0f; break;
-      default:            animLimit = 32.0f; break;
-   }
+   const float animLimit = GetAnimLimit();
 
    if (m_hitEvent)
    {

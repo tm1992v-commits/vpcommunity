@@ -19,6 +19,7 @@
 #include "physics/PhysicsEngine.h"
 #include "parts/plunger.h"
 #include "parts/hittarget.h"
+#include "parts/trigger.h"
 #include "parts/bumper.h"
 #include "physics/hitflipper.h"
 #include "math/ModelViewProj.h"
@@ -53,7 +54,7 @@ static const char* const PASSI[] = { "fondo", "palette", "luci", "pezzi", "palla
 static bool Passo(const string& p) { return s_passo == p || (s_passo == "tutti" && p != "esporta"); }
 static bool IsMover(const string& kind) { return kind == "spinner" || kind == "cancello"; } // parts with a physical angle
 // Parts drawn by state (one number in VPX): bumper ring drop, target drop or hit movement, plunger position
-static bool IsState(const string& kind) { return kind == "bumper" || kind == "bersaglio" || kind == "lanciatore"; }
+static bool IsState(const string& kind) { return kind == "bumper" || kind == "bersaglio" || kind == "lanciatore" || kind == "trigger"; }
 static string PassoDi(const string& kind) { return kind == "flipper" ? "palette"s : (kind == "luce" || kind == "luce_rif") ? "luci"s : (kind == "riposo" || IsMover(kind) || IsState(kind)) ? "pezzi"s : "palla"s; }
 
 #if defined(ENABLE_BGFX)
@@ -321,6 +322,7 @@ static void SetPartState(IEditable* part, float v)
       }
       break;
    case eItemHitTarget: static_cast<HitTarget*>(part)->SetAnimOffsetForExport2D(v); break;
+   case eItemTrigger: static_cast<Trigger*>(part)->SetAnimOffsetForExport2D(v); break;
    case eItemPlunger:
       if (HitPlunger* const hp = static_cast<Plunger*>(part)->GetHitPlunger())
       {
@@ -429,6 +431,15 @@ static void TrackMovingPrimitives()
                PLOGI << "Export2D: primitive '" << s_primitives[i]->GetName() << "' moves during the baking";
                break;
             }
+}
+
+// Data to animate a baked trigger (play2d.json "animazione", 2026-12-02): shape, position, VPX animation limit and speed
+static nlohmann::json TriggerAnimation(const Trigger* const tr)
+{
+   static const char* const SHAPES[] = { "None", "WireA", "Star", "WireB", "Button", "WireC", "WireD", "Inder" };
+   return { { "forma", SHAPES[std::clamp((int)tr->m_d.m_shape, 0, 7)] }, { "centro", { tr->m_d.m_vCenter.x, tr->m_d.m_vCenter.y } }, { "raggio", tr->m_d.m_radius },
+      { "rotazione_gradi", tr->m_d.m_rotation }, { "altezza_urto", tr->m_d.m_hit_height }, { "spessore_filo", tr->m_d.m_wireThickness }, { "limite", tr->GetAnimLimit() },
+      { "velocita", tr->m_d.m_animSpeed }, { "superficie", tr->m_d.m_szSurface } };
 }
 
 static void BuildJobs()
@@ -540,6 +551,18 @@ static void BuildJobs()
             else
                values = { 0.f, 4.333f, 8.667f, 13.f };
             rest = t->GetAnimOffset();
+         }
+         else if (part->GetItemType() == eItemTrigger)
+         {
+            // Visible triggers (rollover wires, buttons, stars): one image per state of the VPX animation (up at rest, pressed
+            // down by the ball), so that they are no longer painted at rest in the rest layer (2026-12-02)
+            Trigger* const tr = static_cast<Trigger*>(part);
+            if (!tr->m_d.m_visible || tr->m_d.m_shape == TriggerNone)
+               continue;
+            const float limit = tr->GetAnimLimit();
+            kind = "trigger";
+            values = { 0.f, -limit * 0.5f, -limit };
+            rest = tr->GetAnimOffset();
          }
          else if (part->GetItemType() == eItemPlunger)
          {
@@ -1686,12 +1709,53 @@ static bool BakeFinal()
       if (frames.count(key)) // parts never visible are left out
          frames[key].push_back({ { "valore", e.value("valore", 0.f) }, { "x", 0 }, { "y", 0 }, { "w", 0 }, { "h", 0 }, { "u0", 0 }, { "v0", 0 }, { "u1", 0 }, { "v1", 0 } });
    }
+   // Visible parts drawn by state with no pixel in any state (2026-12-02): completely behind other static parts in the baked
+   // view (e.g. a bumper under a lamp and a sphere). Nothing of them can be seen, so no image is made; it is said in the log
+   // and in play2d.json ("parti_nascoste"), to tell it apart from a bake that failed
+   nlohmann::json hidden = nlohmann::json::array();
+   {
+      std::set<std::pair<string, string>> seen;
+      for (const nlohmann::json& e : emptyStates)
+      {
+         const std::pair<string, string> key { e.value("nome", ""s), e.value("tipo", ""s) };
+         if (frames.count(key) || !IsState(key.second) || !seen.insert(key).second)
+            continue;
+         for (IEditable* part : g_pplayer->m_ptable->GetParts())
+         {
+            if (part->GetName() != key.first)
+               continue;
+            bool visible = false;
+            switch (part->GetItemType())
+            {
+            case eItemBumper: visible = static_cast<Bumper*>(part)->m_d.m_visible; break;
+            case eItemHitTarget: visible = static_cast<HitTarget*>(part)->m_d.m_visible; break;
+            case eItemTrigger: visible = static_cast<Trigger*>(part)->m_d.m_visible; break;
+            case eItemPlunger: visible = static_cast<Plunger*>(part)->m_d.m_visible; break;
+            default: break;
+            }
+            if (visible)
+            {
+               hidden.push_back({ { "nome", key.first }, { "tipo", key.second }, { "motivo", "completamente dietro altre parti statiche nella vista cotta: nessun pixel visibile in nessuno stato" } });
+               PLOGW << "Export2D: visible part '" << key.first << "' (" << key.second << ") is completely behind static parts in the baked view: no image in any state (nothing of it can be seen)";
+            }
+            break;
+         }
+      }
+   }
    nlohmann::json parti = nlohmann::json::array();
    for (const auto& key : order)
    {
       nlohmann::json fr = frames[key];
       std::stable_sort(fr.begin(), fr.end(), [](const nlohmann::json& a, const nlohmann::json& b) { return a["valore"].get<float>() < b["valore"].get<float>(); });
-      parti.push_back({ { "nome", key.first }, { "tipo", key.second }, { "fotogrammi", fr } });
+      nlohmann::json pj = { { "nome", key.first }, { "tipo", key.second }, { "fotogrammi", fr } };
+      if (key.second == "trigger")
+         for (IEditable* part : g_pplayer->m_ptable->GetParts())
+            if (part->GetItemType() == eItemTrigger && part->GetName() == key.first)
+            {
+               pj["animazione"] = TriggerAnimation(static_cast<Trigger*>(part));
+               break;
+            }
+      parti.push_back(std::move(pj));
    }
 
    // Old 'sopra' layer (height threshold), kept for runtimes without the exact cover
@@ -1760,6 +1824,8 @@ static bool BakeFinal()
       j["schermo"] = sc;
    }
    j["parti"] = parti;
+   if (!hidden.empty())
+      j["parti_nascoste"] = hidden;
    {
       std::ofstream f(out / "play2d.json", std::ios::trunc);
       f << j.dump(2) << "\n";
@@ -1974,7 +2040,7 @@ void BeforeRender()
             const ItemTypeEnum t = part->GetItemType();
             if (t == eItemBall || t == eItemFlipper || t == eItemLight || t == eItemFlasher)
                continue;
-            if ((t == eItemBumper || t == eItemHitTarget || t == eItemPlunger) && s_stateRest.count(part))
+            if ((t == eItemBumper || t == eItemHitTarget || t == eItemPlunger || t == eItemTrigger) && s_stateRest.count(part))
                continue; // drawn by state
             bool linked = false;
             for (size_t i = 0; i < s_primitives.size(); i++)

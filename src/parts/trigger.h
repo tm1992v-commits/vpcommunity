@@ -104,6 +104,10 @@ public:
    void WriteRegDefaults() final;
 
    void TriggerAnimationHit();
+   // Export2D/Play2D (2D baking): vertical offset of the trigger (0 = up, -GetAnimLimit() = fully pressed)
+   float GetAnimOffset() const { return m_animHeightOffset; }
+   void SetAnimOffsetForExport2D(const float v) { m_animHeightOffset = v; m_doAnimation = false; m_hitEvent = false; m_unhitEvent = false; }
+   float GetAnimLimit() const;
    void TriggerAnimationUnhit();
    void OnHit(bool hit);
 

@@ -16,6 +16,7 @@
 #include "parts/pintable.h"
 #include "physics/hitplunger.h"
 #include "parts/hittarget.h"
+#include "parts/trigger.h"
 #include "parts/bumper.h"
 #include "parts/plunger.h"
 #include "renderer/RenderDevice.h"
@@ -503,7 +504,7 @@ static bool FlipperAboveBall(Flipper* flipper)
    return false;
 }
 
-static bool IsState(const string& kind) { return kind == "bumper" || kind == "bersaglio" || kind == "lanciatore"; }
+static bool IsState(const string& kind) { return kind == "bumper" || kind == "bersaglio" || kind == "lanciatore" || kind == "trigger"; }
 
 // Current state of a part drawn by state (bumper ring, target movement, plunger position)
 static float PartState(const SpritePart& sp)
@@ -516,6 +517,7 @@ static float PartState(const SpritePart& sp)
       return hc ? hc->m_bumperanim_ringAnimOffset : 0.f;
    }
    case eItemHitTarget: return static_cast<HitTarget*>(sp.part)->GetAnimOffset();
+   case eItemTrigger: return static_cast<Trigger*>(sp.part)->GetAnimOffset();
    case eItemPlunger:
    {
       const HitPlunger* const hp = static_cast<Plunger*>(sp.part)->GetHitPlunger();
