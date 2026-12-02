@@ -11,7 +11,10 @@
 0. **Not published yet (2026-12-01):** newer Export2D work exists in the maintainer's local copy (layered bake of
    the parts changed by the table script, also invisible at start; package manifest with SHA-256). Publishing it
    needs the maintainer's OK and a licence check of every changed file; then update ROADMAP ("Record" step) and STATE.
-1. Automated tests for Export2D and Play2D (none yet; first idea: doctest for the asset register `registro.json`).
+   Since 2026-12-02 the local copy also has: layer above the ball kept under script parts hidden at start, and the
+   same trigger / weight code as this fork. The trigger and weight changes are already here (local commits, not pushed).
+1. More automated tests for Export2D and Play2D (only the weight summary logic is tested; first idea: doctest for the asset register `registro.json`).
+1b. Try the trigger images in Play2D on a screen (rollover wires going down when the ball passes); done: PERF-007b (weight summary, 2026-12-02).
 2. Test the Screen & Framing panel with real clicks (Save preferences, Reset, Preview in VPX).
 3. Rebuild and test the current version for Android.
 4. Run `scripts/vpcommunity/raspberry/build_rpi.sh` on a Raspberry Pi and report FPS, keys, audio, memory.

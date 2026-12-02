@@ -22,6 +22,13 @@ while VPX physics and table script stay unchanged.
 ## What works (per ROADMAP "Done" and README status table)
 - Export 2D on our Linux PC test tables: background with depth, flippers (24 angles), lights, spinners, gates,
   bumper rings, drop/hit targets, plunger, ball; separate steps with asset register and check before export.
+- Table weight (PERF-007b, 2026-12-02): the final export prints one line "Peso del tavolo: ..." (memory, lights, images on the
+  playfield, collision shapes, with traffic lights) and writes `peso.json`; same counts, thresholds and text as the CHECK of
+  the Pinball Editor 2D (`src/renderer/Export2DWeight.h`). Collision shapes exact; lights equal when every visible light is
+  baked; images on the playfield and memory are estimates (the file says so).
+- Visible triggers (rollover wires, buttons, stars) are baked as moving parts of kind `trigger` (3 states: up, half, down;
+  `animazione` data in `play2d.json`) and no longer painted at rest in the rest layer; Play2D draws them by state (not tried
+  on a screen yet). Visible state parts that are completely behind other static parts are listed in `parti_nascoste`.
 - Play2D: about 60 FPS on a Redmi Note 11 (older build); 3D on the same phone about 4.5 FPS.
 - Export 2D menu and Screen & Framing panel in LiveEdit (panel only partly tested by hand).
 - Verified build: Linux Mint 22.3, x86_64, GCC 13.3 (see BUILD.md).
@@ -30,7 +37,8 @@ while VPX physics and table script stay unchanged.
 - Android build of the current version (only an older build was tested).
 - `scripts/vpcommunity/raspberry/build_rpi.sh`: written, never run.
 - Windows: the Export 2D menu uses POSIX shell commands.
-- Automated tests for Export2D/Play2D: none (only upstream VPX tests exist).
+- Automated tests for Export2D/Play2D: only the plain logic of the weight summary (`tests/misc/test-export2d-weight.cpp`); the baking itself has none.
+- The newer local Export2D (hidden-at-start script parts, `editor2d.json`, manifest) is still not published; the fix that keeps the layer above the ball (`sopra.png`) under script parts hidden at start exists only there (this fork does not bake those parts).
 
 ## Planned
 See ROADMAP.md "To do" and "Long term". The "Record" step is only partly present: `TrackMovingPrimitives()` in
