@@ -4,6 +4,7 @@
 #include "core/stdafx.h"
 #include "renderer/RenderView.h"
 #include "Export2D.h"
+#include "Export2DWeight.h"
 
 #include "core/player.h"
 #include "parts/ball.h"
@@ -12,8 +13,10 @@
 #include "parts/spinner.h"
 #include "physics/collideex.h"
 #include "parts/light.h"
+#include "parts/flasher.h"
 #include "parts/primitive.h"
 #include "physics/hitplunger.h"
+#include "physics/PhysicsEngine.h"
 #include "parts/plunger.h"
 #include "parts/hittarget.h"
 #include "parts/bumper.h"
@@ -1160,6 +1163,127 @@ static bool BallFrameWhole(const nlohmann::json& list, int w, int h)
    return 0.9f < aspect && aspect < 1.1f && (float)std::min(w, h) >= 0.85f * (float)maxSide;
 }
 
+// Table weight summary (PERF-007b, 2026-12-02): same counts and text as the CHECK of the Pinball Editor 2D, see Export2DWeight.h.
+// Reads the table (lights, flashers, collision shapes) and the baked parts; the plain logic is in Export2DWeight.h.
+static Export2DWeight::Result ComputeWeight(const nlohmann::json& parti, const int W, const int H, const double* const VP, const std::vector<uint8_t>& sopra)
+{
+   using namespace Export2DWeight;
+   const PinTable* const t = g_pplayer->m_ptable;
+   Inputs in;
+   const double tw = t->m_right - t->m_left, th = t->m_bottom - t->m_top; // VPX units, from the corner (0,0) as the editor does
+   in.tableWmm = std::round(tw * MM_PER_UNIT);
+   in.tableHmm = std::round(th * MM_PER_UNIT);
+   // table corners in the baked picture (row vector convention, as VPX): the rectangle the editor cuts out of fondo.png
+   auto px = [&](const double x, const double y, double* o)
+   {
+      double q[4];
+      for (int k = 0; k < 4; k++)
+         q[k] = x * VP[k] + y * VP[4 + k] + VP[12 + k];
+      o[0] = ((q[0] / q[3]) + 1.0) * 0.5 * W;
+      o[1] = (1.0 - (q[1] / q[3])) * 0.5 * H;
+   };
+   double p00[2], p10[2], p11[2];
+   px(0, 0, p00);
+   px(tw, 0, p10);
+   px(tw, th, p11);
+   in.cropW = std::round(p11[0] - p00[0]);
+   in.cropH = std::round(p11[1] - p00[1]);
+   in.pxPerMm = in.tableWmm > 0.0 ? std::abs(p10[0] - p00[0]) / in.tableWmm : 0.0;
+   {
+      const int x0 = std::max(0, (int)std::lround(p00[0])), y0 = std::max(0, (int)std::lround(p00[1]));
+      const int x1 = std::min(W, x0 + (int)in.cropW), y1 = std::min(H, y0 + (int)in.cropH);
+      for (int y = y0; y < y1 && !in.aboveLayerNotEmpty; y++)
+         for (int x = x0; x < x1; x++)
+            if (sopra[((size_t)y * W + x) * 4 + 3])
+            {
+               in.aboveLayerNotEmpty = true;
+               break;
+            }
+   }
+   for (const HitObject* ho : g_pplayer->m_physics->GetHitObjects())
+      if (ho)
+         in.hitShapes++;
+   auto box = [](const DragPointCurve& c, double& x0, double& y0, double& x1, double& y1)
+   {
+      x0 = y0 = 1e30;
+      x1 = y1 = -1e30;
+      bool any = false;
+      for (const auto& dp : c.GetPoints())
+      {
+         const double x = dp->GetX() * MM_PER_UNIT, y = dp->GetY() * MM_PER_UNIT;
+         x0 = std::min(x0, x);
+         x1 = std::max(x1, x);
+         y0 = std::min(y0, y);
+         y1 = std::max(y1, y);
+         any = true;
+      }
+      return any;
+   };
+   for (IEditable* part : t->GetParts())
+   {
+      if (part->GetItemType() == eItemLight)
+      {
+         const Light* const l = static_cast<const Light*>(part);
+         LightIn li;
+         li.name = part->GetName();
+         li.visible = l->m_d.m_visible;
+         li.onSurface = !l->m_d.m_szSurface.empty();
+         li.hasShape = box(l->m_curve, li.x0, li.y0, li.x1, li.y1);
+         li.falloffMm = l->m_d.m_falloff * MM_PER_UNIT;
+         li.bulb = l->m_d.m_BulbLight;
+         li.cx = l->m_d.m_vCenter.x * MM_PER_UNIT;
+         li.cy = l->m_d.m_vCenter.y * MM_PER_UNIT;
+         in.lights.push_back(li);
+      }
+      else if (part->GetItemType() == eItemFlasher)
+      {
+         const Flasher* const f = static_cast<const Flasher*>(part);
+         FlasherIn fi;
+         fi.name = part->GetName();
+         fi.visible = f->m_d.m_isVisible;
+         fi.additive = f->m_d.m_addBlend != 0;
+         fi.hasImage = !f->m_d.m_szImageA.empty();
+         if (fi.hasImage)
+            if (const Texture* const img = t->GetImage(f->m_d.m_szImageA))
+            {
+               fi.imgW = (int)img->m_width;
+               fi.imgH = (int)img->m_height;
+            }
+         double x0, y0, x1, y1;
+         if (box(f->m_curve, x0, y0, x1, y1))
+         {
+            fi.w = x1 - x0;
+            fi.h = y1 - y0;
+            fi.cx = (x0 + x1) * 0.5;
+            fi.cy = (y0 + y1) * 0.5;
+         }
+         in.flashers.push_back(fi);
+      }
+   }
+   for (const nlohmann::json& p : parti)
+   {
+      PartIn pi;
+      pi.name = p.value("nome", ""s);
+      pi.type = p.value("tipo", ""s);
+      for (const nlohmann::json& fr : p.value("fotogrammi", nlohmann::json::array()))
+         if (fr.value("w", 0) > 0 && fr.value("h", 0) > 0)
+            pi.frames.push_back({ fr.value("w", 0), fr.value("h", 0) });
+      in.parts.push_back(std::move(pi));
+   }
+   return Evaluate(in);
+}
+
+// Writes peso.json in the final folder and prints the summary (same text as the editor's CHECK)
+static bool WriteWeight(const std::filesystem::path& out, const nlohmann::json& parti, const int W, const int H, const double* const VP, const std::vector<uint8_t>& sopra)
+{
+   const Export2DWeight::Result w = ComputeWeight(parti, W, H, VP, sopra);
+   std::ofstream f(out / "peso.json", std::ios::trunc);
+   f << Export2DWeight::ToJson(w).dump(2) << "\n";
+   PLOGI << "Export2D: " << Export2DWeight::Summary(w);
+   PLOGI << "Export2D: weight: collision shapes exact, lights as in the editor, images on the playfield and memory are estimates (see peso.json)";
+   return (bool)f;
+}
+
 static bool BakeFinal()
 {
    constexpr float soglia = 60.f; // height above which the old 'sopra' layer covers the ball (kept for old runtimes)
@@ -1641,6 +1765,7 @@ static bool BakeFinal()
       f << j.dump(2) << "\n";
       ok = ok && (bool)f;
    }
+   ok = ok && WriteWeight(out, parti, W, H, VP, sopra);
    PLOGI << "Export2D: final 2D folder " << (ok ? "written to " : "NOT written (error) to ") << PathToUTF8(out) << " (" << imgs.size() << " images of " << parti.size() << " parts)";
    return ok;
 }

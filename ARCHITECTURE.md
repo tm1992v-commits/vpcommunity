@@ -44,6 +44,10 @@ Flow of one bake:
    off. Parts attached to flippers by the script are found by comparing primitives at rest and raised.
 4. `esporta`: checks the register, then writes the final folder: tonemapped background (VPX AgX), `sopra.png`
    (static parts above the ball: ramps, wire rails), sprite atlases, depth map, `play2d.json`.
+   Also **table weight** (`src/renderer/Export2DWeight.h`, `peso.json` + one log line "Peso del tavolo: ..."): the same
+   summary as the Pinball Editor 2D CHECK (memory, lights, images on the playfield, collision shapes, same thresholds
+   and text). Collision shapes are exact; lights match the editor when every visible light is baked; images on the
+   playfield and memory are estimates (`peso.json` says which).
 5. `misura` + Screen & Framing settings (`Player.Export2DZoom/OffsetX/OffsetY/StretchX/StretchY`,
    `Player.PlayfieldTopBand`, `ScreenPlayerZ`, `ScreenInclination`) fit the table to the target screen.
 

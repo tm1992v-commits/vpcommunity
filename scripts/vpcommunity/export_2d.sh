@@ -14,7 +14,8 @@ cd "$VPX_DIR"
 VPX_EXPORT2D="$OUT" VPX_EXPORT2D_PASSO="${STEP:-tutti}" VPX_EXPORT2D_USCITA="${OUTPUT:-}" timeout 600 \
   ./VPinballX_BGFX -PrefPath "$VPX_DIR/export2d/" -Ini "$PROFILE" -TableIni "$TINI" -Play "$TABLE" > "$OUT/vpx.log" 2>&1
 if [ "${STEP:-tutti}" = esporta ]; then
-  grep -q "final 2D folder written" "$OUT/vpx.log" && { grep "final 2D folder" "$OUT/vpx.log"; exit 0; }
+  # the "table weight" summary has the same text as the Pinball Editor 2D CHECK (details: peso.json in the final folder)
+  grep -q "final 2D folder written" "$OUT/vpx.log" && { grep "final 2D folder" "$OUT/vpx.log"; grep -o "Peso del tavolo:.*" "$OUT/vpx.log"; exit 0; }
   echo "Not exported, see $OUT/vpx.log and $OUT/controllo.json"; exit 1
 fi
 grep -q "asset register updated" "$OUT/vpx.log" && echo "OK step ${STEP:-tutti}: $OUT" || { echo "ERROR: see $OUT/vpx.log"; exit 1; }
