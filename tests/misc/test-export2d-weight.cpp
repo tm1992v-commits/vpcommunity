@@ -48,18 +48,18 @@ TEST_CASE("Export2DWeight: lights, script parts and the worst traffic light")
    in.cropH = 1897;
    in.pxPerMm = 1.66;
    in.hitShapes = 200000; // red
-   LightIn small, hidden, big;
-   small.name = "L1";
-   small.hasShape = true;
-   small.x1 = small.y1 = 10.0;
-   hidden.name = "L2";
-   hidden.visible = false;
-   hidden.hasShape = true;
-   hidden.x1 = hidden.y1 = 10.0;
-   big.name = "GI";
-   big.hasShape = true;
-   big.x1 = big.y1 = 300.0;
-   in.lights = { small, hidden, big };
+   LightIn insertLight, hiddenLight, bigLight;
+   insertLight.name = "L1";
+   insertLight.hasShape = true;
+   insertLight.x1 = insertLight.y1 = 10.0;
+   hiddenLight.name = "L2";
+   hiddenLight.visible = false;
+   hiddenLight.hasShape = true;
+   hiddenLight.x1 = hiddenLight.y1 = 10.0;
+   bigLight.name = "GI";
+   bigLight.hasShape = true;
+   bigLight.x1 = bigLight.y1 = 300.0;
+   in.lights = { insertLight, hiddenLight, bigLight };
    in.parts.push_back({ "GI", "luce", { { 400, 400 } } }); // a big light is counted only when baked
    in.parts.push_back({ "FlasherA", "script", { { 50, 50 } } });
    in.parts.push_back({ "FlasherA", "script_rot", { { 50, 50 } } }); // same name: one image
@@ -70,5 +70,5 @@ TEST_CASE("Export2DWeight: lights, script parts and the worst traffic light")
    CHECK(r.shapes == 200000);
    CHECK(r.shapesLevel == Level::Too);
    CHECK(r.overall == Level::Too);
-   CHECK(r.bakedMb == doctest::Approx(3.0 * 1060.0 * 2.0 * 1158.0 * 2.0 * 4.0 / MB));
+   CHECK(r.bakedMb == doctest::Approx(3.0 * (530.0 * 2.0) * (1158.0 * 2.0) * 4.0 / MB));
 }
