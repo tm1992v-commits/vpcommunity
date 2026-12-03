@@ -5,6 +5,7 @@
 #include "renderer/RenderView.h"
 #include "Export2D.h"
 #include "Export2DWeight.h"
+#include "core/vpversion.h"
 
 #include "core/player.h"
 #include "parts/ball.h"
@@ -12,15 +13,20 @@
 #include "parts/gate.h"
 #include "parts/spinner.h"
 #include "physics/collideex.h"
+#include "physics/PhysicsEngine.h"
 #include "parts/light.h"
-#include "parts/flasher.h"
 #include "parts/primitive.h"
 #include "physics/hitplunger.h"
 #include "physics/PhysicsEngine.h"
 #include "parts/plunger.h"
 #include "parts/hittarget.h"
-#include "parts/trigger.h"
 #include "parts/bumper.h"
+#include "parts/kicker.h"
+#include "parts/ramp.h"
+#include "parts/rubber.h"
+#include "parts/surface.h"
+#include "parts/trigger.h"
+#include "parts/flasher.h"
 #include "physics/hitflipper.h"
 #include "math/ModelViewProj.h"
 #include "renderer/RenderDevice.h"
@@ -55,7 +61,11 @@ static bool Passo(const string& p) { return s_passo == p || (s_passo == "tutti" 
 static bool IsMover(const string& kind) { return kind == "spinner" || kind == "cancello"; } // parts with a physical angle
 // Parts drawn by state (one number in VPX): bumper ring drop, target drop or hit movement, plunger position
 static bool IsState(const string& kind) { return kind == "bumper" || kind == "bersaglio" || kind == "lanciatore" || kind == "trigger"; }
-static string PassoDi(const string& kind) { return kind == "flipper" ? "palette"s : (kind == "luce" || kind == "luce_rif") ? "luci"s : (kind == "riposo" || IsMover(kind) || IsState(kind)) ? "pezzi"s : "palla"s; }
+// Parts changed by the table script (2026-12-01, full export): shown / hidden («script»), image swapped by the script
+// («script_img», one image per image name written in the script), turned on itself by the script («script_rot», 12
+// frames over 360 degrees)
+static bool IsScriptKind(const string& kind) { return kind == "script" || kind == "script_img" || kind == "script_rot"; }
+static string PassoDi(const string& kind) { return kind == "flipper" ? "palette"s : (kind == "luce" || kind == "luce_rif") ? "luci"s : (kind == "riposo" || kind == "trasparente" || IsScriptKind(kind) || IsMover(kind) || IsState(kind)) ? "pezzi"s : "palla"s; }
 
 #if defined(ENABLE_BGFX)
 static std::mutex s_mutex;
@@ -77,6 +87,9 @@ bool IsEnabled()
    {
       const char* const v = std::getenv("VPX_EXPORT2D");
       s_enabled = (v && *v) ? 1 : 0;
+      // Measurement mode (VPX_MISURA2D, 2026-11-29): no pause either when the window loses the focus (the shots would stop)
+      if (const char* const m = std::getenv("VPX_MISURA2D"); m && *m)
+         Player::s_ignoreWndFocus = true;
       if (s_enabled)
       {
          s_folder = std::filesystem::path(v);
@@ -305,6 +318,28 @@ struct SpriteGroup
    bool resolved = false;
 };
 static std::vector<SpriteGroup> s_groups;
+static int s_restGroup = -1; // group of the rest layer: transparent parts are baked only when they are in it
+
+// Opacity of a part seen from above (2026-12-03, transparency map): the material alpha VPX uses when it draws the part
+// (Shader: alpha = opacity active ? opacity : 1). 1 = opaque or not visible. Only ramps, walls (top), primitives and
+// rubbers: the parts of the rest layer that can be see-through. Image alpha is not counted (see trasparenza.bin notes).
+static float PartOpacity(IEditable* part)
+{
+   string mat;
+   bool visible = false;
+   switch (part->GetItemType())
+   {
+   case eItemRamp: { const Ramp* const r = static_cast<Ramp*>(part); visible = r->m_d.m_visible; mat = r->m_d.m_szMaterial; break; }
+   case eItemSurface: { const Surface* const s = static_cast<Surface*>(part); visible = s->m_d.m_topBottomVisible; mat = s->m_d.m_szTopMaterial; break; }
+   case eItemPrimitive: { const Primitive* const p = static_cast<Primitive*>(part); visible = p->m_d.m_visible; mat = p->m_d.m_szMaterial; break; }
+   case eItemRubber: { const Rubber* const r = static_cast<Rubber*>(part); visible = r->m_d.m_visible; mat = r->m_d.m_szMaterial; break; }
+   default: return 1.f;
+   }
+   const Material* const m = visible ? g_pplayer->m_ptable->GetMaterial(mat) : nullptr;
+   if (!m || !m->m_bOpacityActive)
+      return 1.f;
+   return std::clamp(m->m_fOpacity, 0.f, 1.f);
+}
 static std::vector<Primitive*> s_primitives;
 static std::map<IEditable*, std::pair<float, float>> s_flipperAngles; // original start / end angles
 static std::map<IEditable*, float> s_moverRest; // spinners and gates: angle at rest (held there while baking the others)
@@ -337,6 +372,7 @@ static int s_stepsSpinner = 24, s_stepsGate = 12;
 static std::vector<Light*> s_lights;
 static std::vector<Vertex3Ds> s_ballPos; // ball baking positions (playfield)
 static Ball* s_bakeBall = nullptr;
+static bool WriteEditorInfo(const std::filesystem::path& out);
 static std::vector<float> s_firstSnapshot;   // primitives at the start of the sprite phase
 static std::vector<bool> s_everMoved;        // primitives that moved at any time during the baking (never in the rest layer)
 static constexpr int WAIT_PROBE = 30;        // probes wait longer: scripts may move decorations from timers
@@ -433,6 +469,316 @@ static void TrackMovingPrimitives()
             }
 }
 
+// Parts the TABLE SCRIPT shows / hides or drops / raises (2026-11-29, point C of the editor plan): «NAME.Visible = …» or
+// «NAME.IsDropped = …» anywhere in the script, also through «For Each x In COLLECTION … x.Visible = … Next». Each one gets
+// its own images (shown, hidden) even when it is invisible at the start, and stays out of the rest layer: the 2D game
+// switches it. The same rule for every table: only the script text is read, nothing of it is run here. Lights and the
+// parts with their own images (flippers, spinners, gates, bumpers, targets, plunger) keep their own baking. Parts drawn
+// in the static prepass never change on screen in VPX either: their images come out empty and they are left out.
+struct ScriptPart
+{
+   IEditable* part;
+   bool visible = false, dropped = false, collidable = false; // properties the script writes
+   bool startVisible = true, startDropped = false, startCollidable = true;
+   // 2026-12-01 (full export): properties that MOVE the part (RotX, TransY…) and image names the script gives it
+   std::vector<string> moved;
+   std::vector<string> images;
+   string imageProp;                 // "Image" or "ImageA" (the property the script writes)
+   string startImage;
+   std::map<string, float> startMoved;
+   string spinProp;                  // RotX / RotY: the part turns on itself (frames), "" = moved as one image by the game
+};
+static std::vector<ScriptPart> s_scriptParts;
+
+static IDispatch* PartDispatch(IEditable* part) { return part && part->GetIScriptable() ? part->GetIScriptable()->GetIDispatch() : nullptr; }
+
+static bool GetBoolProp(IEditable* part, const wchar_t* name, bool& out)
+{
+   IDispatch* const d = PartDispatch(part);
+   DISPID id;
+   LPOLESTR n = const_cast<LPOLESTR>(name);
+   if (!d || FAILED(d->GetIDsOfNames(IID_NULL, &n, 1, 0, &id)))
+      return false;
+   DISPPARAMS none = { nullptr, nullptr, 0, 0 };
+   VARIANT v;
+   VariantInit(&v);
+   if (FAILED(d->Invoke(id, IID_NULL, 0, DISPATCH_PROPERTYGET, &none, &v, nullptr, nullptr)) || V_VT(&v) != VT_BOOL)
+      return false;
+   out = V_BOOL(&v) != VARIANT_FALSE;
+   return true;
+}
+
+static void SetBoolProp(IEditable* part, const wchar_t* name, bool val)
+{
+   IDispatch* const d = PartDispatch(part);
+   DISPID id;
+   LPOLESTR n = const_cast<LPOLESTR>(name);
+   if (!d || FAILED(d->GetIDsOfNames(IID_NULL, &n, 1, 0, &id)))
+      return;
+   VARIANT a;
+   VariantInit(&a);
+   V_VT(&a) = VT_BOOL;
+   V_BOOL(&a) = val ? VARIANT_TRUE : VARIANT_FALSE;
+   DISPID put = DISPID_PROPERTYPUT;
+   DISPPARAMS prm = { &a, &put, 1, 1 };
+   d->Invoke(id, IID_NULL, 0, DISPATCH_PROPERTYPUT, &prm, nullptr, nullptr, nullptr);
+}
+
+static bool GetVariantProp(IEditable* part, const wchar_t* name, VARIANT& out)
+{
+   IDispatch* const d = PartDispatch(part);
+   DISPID id;
+   LPOLESTR n = const_cast<LPOLESTR>(name);
+   VariantInit(&out);
+   if (!d || FAILED(d->GetIDsOfNames(IID_NULL, &n, 1, 0, &id)))
+      return false;
+   DISPPARAMS none = { nullptr, nullptr, 0, 0 };
+   return SUCCEEDED(d->Invoke(id, IID_NULL, 0, DISPATCH_PROPERTYGET, &none, &out, nullptr, nullptr));
+}
+
+static void SetVariantProp(IEditable* part, const wchar_t* name, VARIANT& val)
+{
+   IDispatch* const d = PartDispatch(part);
+   DISPID id;
+   LPOLESTR n = const_cast<LPOLESTR>(name);
+   if (!d || FAILED(d->GetIDsOfNames(IID_NULL, &n, 1, 0, &id)))
+      return;
+   DISPID put = DISPID_PROPERTYPUT;
+   DISPPARAMS prm = { &val, &put, 1, 1 };
+   d->Invoke(id, IID_NULL, 0, DISPATCH_PROPERTYPUT, &prm, nullptr, nullptr, nullptr);
+}
+
+static std::wstring Wide(const string& s) { return std::wstring(s.begin(), s.end()); }
+
+static float GetFloatProp(IEditable* part, const string& name, float def = 0.f)
+{
+   VARIANT v;
+   if (!GetVariantProp(part, Wide(name).c_str(), v))
+      return def;
+   VARIANT r;
+   VariantInit(&r);
+   const float f = SUCCEEDED(VariantChangeType(&r, &v, 0, VT_R4)) ? V_R4(&r) : def;
+   VariantClear(&v);
+   return f;
+}
+
+static void SetFloatProp(IEditable* part, const string& name, float f)
+{
+   VARIANT v;
+   VariantInit(&v);
+   V_VT(&v) = VT_R4;
+   V_R4(&v) = f;
+   SetVariantProp(part, Wide(name).c_str(), v);
+}
+
+static string GetStringProp(IEditable* part, const string& name)
+{
+   VARIANT v;
+   if (!GetVariantProp(part, Wide(name).c_str(), v) || V_VT(&v) != VT_BSTR || !V_BSTR(&v))
+      return string();
+   const std::wstring w(V_BSTR(&v));
+   VariantClear(&v);
+   return string(w.begin(), w.end());
+}
+
+static void SetStringProp(IEditable* part, const string& name, const string& s)
+{
+   VARIANT v;
+   VariantInit(&v);
+   V_VT(&v) = VT_BSTR;
+   V_BSTR(&v) = SysAllocString(Wide(s).c_str());
+   SetVariantProp(part, Wide(name).c_str(), v);
+   VariantClear(&v);
+}
+
+static const char* const MOVE_PROPS[] = { "rotx", "roty", "rotz", "transx", "transy", "transz", "objrotx", "objroty", "objrotz" };
+
+// Script text, line by line, without comments, lower case: the names and properties written by it
+static void FindScriptParts()
+{
+   s_scriptParts.clear();
+   PinTable* const t = g_pplayer->m_ptable;
+   std::map<string, std::set<string>> props; // lower case name -> "visible" / "isdropped" / "collidable"
+   const string src = lowerCase(t->m_script_text.empty() ? DesignTable()->m_script_text : t->m_script_text);
+   std::vector<std::pair<string, string>> loops; // For Each variable -> collection
+   auto isWord = [](char c) { return std::isalnum((unsigned char)c) || c == '_'; };
+   size_t pos = 0;
+   while (pos < src.size())
+   {
+      size_t end = src.find('\n', pos);
+      if (end == string::npos)
+         end = src.size();
+      string line = src.substr(pos, end - pos);
+      pos = end + 1;
+      bool inText = false;
+      for (size_t i = 0; i < line.size(); i++)
+      {
+         if (line[i] == '"')
+            inText = !inText;
+         else if (line[i] == '\'' && !inText)
+         {
+            line.resize(i);
+            break;
+         }
+      }
+      // statements of the line (split on ':' outside texts)
+      std::vector<string> parts;
+      {
+         string cur;
+         inText = false;
+         for (char c : line)
+         {
+            if (c == '"')
+               inText = !inText;
+            if (c == ':' && !inText)
+            {
+               parts.push_back(cur);
+               cur.clear();
+            }
+            else
+               cur += c;
+         }
+         parts.push_back(cur);
+      }
+      for (string st : parts)
+      {
+         const size_t a = st.find_first_not_of(" \t\r");
+         if (a == string::npos)
+            continue;
+         st = st.substr(a);
+         if (st.rfind("for each ", 0) == 0)
+         {
+            std::istringstream is(st.substr(9));
+            string var, in, coll;
+            is >> var >> in >> coll;
+            if (in == "in" && !var.empty() && !coll.empty())
+               loops.push_back({ var, coll });
+            continue;
+         }
+         if ((st == "next" || st.rfind("next ", 0) == 0 || st.rfind("next\r", 0) == 0) && !loops.empty())
+         {
+            loops.pop_back();
+            continue;
+         }
+         // 2026-12-01: «FlashForMs NAME, …» blinks a light or shows / hides a flasher (the script builds the flasher
+         // timer at run time, «Me.Visible»: its name is only in the call)
+         if (st.rfind("flashforms ", 0) == 0)
+         {
+            std::istringstream is(st.substr(11));
+            string nm;
+            std::getline(is, nm, ',');
+            nm.erase(std::remove_if(nm.begin(), nm.end(), [](char c) { return c == ' ' || c == '\t' || c == '\r'; }), nm.end());
+            if (!nm.empty())
+               props[nm].insert("visible");
+         }
+         // NAME.PROPERTY = (spaces allowed around the dot and the sign); «If … Then NAME.Visible = 1» too
+         static const char* const PROPS[] = { "visible", "isdropped", "collidable", "rotx", "roty", "rotz", "transx", "transy", "transz",
+            "objrotx", "objroty", "objrotz", "image", "imagea" };
+         for (const char* pr : PROPS)
+         {
+            const string key = string(".") + pr;
+            for (size_t k = st.find(key); k != string::npos; k = st.find(key, k + 1))
+            {
+               size_t e = k + key.size();
+               if (e < st.size() && isWord(st[e]))
+                  continue;
+               while (e < st.size() && (st[e] == ' ' || st[e] == '\t'))
+                  e++;
+               if (e >= st.size() || st[e] != '=' || (e + 1 < st.size() && st[e + 1] == '='))
+                  continue;
+               size_t b = k;
+               while (b > 0 && (st[b - 1] == ' ' || st[b - 1] == '\t'))
+                  b--;
+               size_t w = b;
+               while (w > 0 && isWord(st[w - 1]))
+                  w--;
+               if (w == b || (w > 0 && st[w - 1] == '.'))
+                  continue; // no name, or a member of something else (a.b.Visible)
+               const string name = st.substr(w, b - w);
+               // image written by the script: keep the image NAME (a text in quotes) to bake the part with it
+               if (string(pr) == "image" || string(pr) == "imagea")
+               {
+                  const size_t q1 = st.find('"', e + 1), q2 = q1 == string::npos ? string::npos : st.find('"', q1 + 1);
+                  if (q2 != string::npos && q2 > q1 + 1)
+                     props[name].insert(string(pr) + "=" + st.substr(q1 + 1, q2 - q1 - 1));
+               }
+               bool viaLoop = false;
+               for (const auto& [var, coll] : loops)
+                  if (var == name)
+                  {
+                     props["@" + coll].insert(pr); // every part of the collection
+                     viaLoop = true;
+                  }
+               if (!viaLoop)
+                  props[name].insert(pr);
+            }
+         }
+      }
+   }
+   std::map<IEditable*, std::set<string>> byPart;
+   for (IEditable* part : t->GetParts())
+      if (const auto it = props.find(lowerCase(part->GetName())); it != props.end())
+         byPart[part].insert(it->second.begin(), it->second.end());
+   for (auto* coll : t->GetCollections())
+      if (const auto it = props.find("@" + lowerCase(static_cast<IScriptable*>(coll)->get_Name())); it != props.end())
+         for (IEditable* part : coll->GetParts())
+            byPart[part].insert(it->second.begin(), it->second.end());
+   for (const auto& [part, pr] : byPart)
+   {
+      const ItemTypeEnum it = part->GetItemType();
+      if (it == eItemLight || it == eItemFlipper || it == eItemSpinner || it == eItemGate || it == eItemBumper || it == eItemHitTarget
+         || it == eItemPlunger || it == eItemBall || it == eItemTimer || it == eItemTextbox || it == eItemDispReel || it == eItemLightSeq)
+         continue;
+      ScriptPart sp { part };
+      sp.visible = pr.count("visible") != 0;
+      sp.dropped = pr.count("isdropped") != 0;
+      sp.collidable = pr.count("collidable") != 0;
+      GetBoolProp(part, L"Visible", sp.startVisible);
+      GetBoolProp(part, L"IsDropped", sp.startDropped);
+      GetBoolProp(part, L"Collidable", sp.startCollidable);
+      for (const char* mp : MOVE_PROPS)
+         if (pr.count(mp))
+         {
+            sp.moved.push_back(mp);
+            sp.startMoved[mp] = GetFloatProp(part, mp);
+            if ((string(mp) == "rotx" || string(mp) == "roty") && sp.spinProp.empty())
+               sp.spinProp = mp;
+         }
+      for (const string& x : pr)
+         for (const char* ip : { "image=", "imagea=" })
+            if (x.rfind(ip, 0) == 0)
+            {
+               sp.imageProp = string(ip) == "image=" ? "Image"s : "ImageA"s;
+               const string im = x.substr(strlen(ip));
+               if (std::find(sp.images.begin(), sp.images.end(), im) == sp.images.end())
+                  sp.images.push_back(im);
+            }
+      if (!sp.imageProp.empty())
+         sp.startImage = GetStringProp(part, sp.imageProp);
+      if (!sp.visible && !sp.dropped && !sp.collidable && sp.moved.empty() && sp.images.empty())
+         continue;
+      s_scriptParts.push_back(sp);
+   }
+   PLOGI << "Export2D: " << s_scriptParts.size() << " parts changed by the table script (Visible / IsDropped / Collidable)";
+}
+
+static const ScriptPart* ScriptPartOf(const IEditable* part)
+{
+   for (const ScriptPart& sp : s_scriptParts)
+      if (sp.part == part)
+         return &sp;
+   return nullptr;
+}
+
+// A part of the script is drawn in a state: 1 = shown (visible, raised), 0 = hidden (invisible or dropped)
+static void SetScriptState(const ScriptPart& sp, bool shown)
+{
+   if (sp.visible)
+      SetBoolProp(sp.part, L"Visible", shown);
+   if (sp.dropped)
+      SetBoolProp(sp.part, L"IsDropped", !shown);
+}
+
 // Data to animate a baked trigger (play2d.json "animazione", 2026-12-02): shape, position, VPX animation limit and speed
 static nlohmann::json TriggerAnimation(const Trigger* const tr)
 {
@@ -472,8 +818,9 @@ static void BuildJobs()
          s_jobs.push_back({ part, part->GetName(), "flipper"s, -1, a0, g });
          s_jobs.push_back({ part, part->GetName(), "flipper"s, -1, a1, g });
       }
-      for (int k = 0; Passo("palette") && k < s_stepsFlipper; k++)
-         s_jobs.push_back({ part, part->GetName(), "flipper"s, k, a0 + (a1 - a0) * (float)k / (float)(s_stepsFlipper - 1), g });
+      // ONE image at rest, full quality: the 2D game turns it around the real pivot (owner 2026-11-28, D-030: no frame series)
+      if (Passo("palette"))
+         s_jobs.push_back({ part, part->GetName(), "flipper"s, 0, a0, g });
    }
    // Spinners and gates: one image per angle (probes first: decorations the script turns with them)
    s_moverRest.clear();
@@ -521,8 +868,14 @@ static void BuildJobs()
             s_jobs.push_back({ part, part->GetName(), kind, -1, a0, g });
             s_jobs.push_back({ part, part->GetName(), kind, -1, (a0 + a1) * 0.5f, g });
          }
-         for (int k = 0; k < steps; k++)
-            s_jobs.push_back({ part, part->GetName(), kind, k, a0 + (a1 - a0) * (float)k / (float)(steps - 1), g });
+         // TWO images (D-030): step 0 = plate / wire flat (seen whole from above: the sprite the 2D game squeezes across the
+         // axis), step 1 = hanging at rest (only measured: how thin the part looks from above, then dropped by the export)
+         const bool free = kind == "spinner" && a1 - a0 > (float)M_PI;
+         const float flat = free ? (float)(M_PI * 0.5) : std::clamp((float)(M_PI * 0.5), std::min(a0, a1), std::max(a0, a1));
+         const float hang = free ? 0.f : std::clamp(0.f, std::min(a0, a1), std::max(a0, a1));
+         (void)steps;
+         s_jobs.push_back({ part, part->GetName(), kind, 0, flat, g });
+         s_jobs.push_back({ part, part->GetName(), kind, 1, hang, g });
       }
    // Bumpers (ring up and down), targets (drop down, hit movement) and the plunger (its travel): one image per state
    s_stateRest.clear();
@@ -582,6 +935,41 @@ static void BuildJobs()
          for (size_t k = 0; k < values.size(); k++)
             s_jobs.push_back({ part, part->GetName(), kind, (int)k, values[k], g });
       }
+   // Parts shown / hidden by the table script (2026-11-29): two images each, 0 = hidden (empty), 1 = shown, also when the
+   // part is invisible at the start (pieces that appear only in some missions)
+   FindScriptParts();
+   if (Passo("pezzi"))
+      for (const ScriptPart& sp : s_scriptParts)
+      {
+         const int g = (int)s_groups.size();
+         bool any = false;
+         if (sp.visible || sp.dropped || !sp.moved.empty())
+         {
+            // shown / hidden; a part only MOVED by the script gets its «shown» image (moved as one image by the game)
+            s_groups.push_back({ sp.part, {}, { sp.part } });
+            any = true;
+            if (sp.visible || sp.dropped)
+               s_jobs.push_back({ sp.part, sp.part->GetName(), "script"s, 0, 0.f, g });
+            s_jobs.push_back({ sp.part, sp.part->GetName(), "script"s, 1, 1.f, g });
+         }
+         if (!sp.images.empty())
+         {
+            const int gi = any ? g : (int)s_groups.size();
+            if (!any)
+               s_groups.push_back({ sp.part, {}, { sp.part } });
+            any = true;
+            for (size_t k = 0; k < sp.images.size(); k++)
+               s_jobs.push_back({ sp.part, sp.part->GetName(), "script_img"s, (int)k, (float)k, gi });
+         }
+         if (!sp.spinProp.empty())
+         {
+            const int gr = any ? g : (int)s_groups.size();
+            if (!any)
+               s_groups.push_back({ sp.part, {}, { sp.part } });
+            for (int k = 0; k < 12; k++)
+               s_jobs.push_back({ sp.part, sp.part->GetName(), "script_rot"s, k, k * 30.f, gr });
+         }
+      }
    // All the other moving parts (bumpers, targets, toys, kickers...) at rest, in one layer (lights off)
    if (Passo("pezzi") && !g_pplayer->m_ptable->GetParts().empty())
    {
@@ -590,6 +978,19 @@ static void BuildJobs()
       s_jobs.push_back({ g_pplayer->m_ptable->GetParts()[0], "riposo"s, "riposo"s, 0, 0.f, g });
       // Same layer again, depth only, with depth writing forced on (transparent ramps and covers too): the ball passes under them
       s_jobs.push_back({ g_pplayer->m_ptable->GetParts()[0], "riposo"s, "riposo"s, 1, 0.f, g });
+      // Same layer again, normal depth, without the see-through parts: the top of the opaque parts
+      s_jobs.push_back({ g_pplayer->m_ptable->GetParts()[0], "riposo"s, "riposo"s, 2, 0.f, g });
+      s_restGroup = g;
+      // Each see-through part of the layer alone, depth forced on: where it covers the opaque top and how much (opacity)
+      int nt = 0;
+      for (IEditable* part : g_pplayer->m_ptable->GetParts())
+         if (const float op = PartOpacity(part); op < 0.999f)
+         {
+            const int gt = (int)s_groups.size();
+            s_groups.push_back({ part, {}, {} });
+            s_jobs.push_back({ part, part->GetName(), "trasparente"s, nt++, op, gt });
+         }
+      PLOGI << "Export2D: " << nt << " see-through parts to bake for the transparency map";
    }
    // Lights: each one alone at full intensity (all the others off), as an additive image over the static table
    // Each light is baked with every part at rest in the scene (bumper caps, targets, toys lit by it), against the same
@@ -689,6 +1090,29 @@ static void ApplyJobState(const SpriteJob& job)
    }
    for (const auto& [part, rest] : s_stateRest)
       SetPartState(part, part == job.part ? job.value : rest);
+   for (const ScriptPart& sp : s_scriptParts) // parts of the script: as at the start, the baked one in its state
+   {
+      const bool mine = job.part == sp.part && IsScriptKind(job.kind);
+      if (sp.visible || sp.dropped)
+      {
+         if (mine && job.kind == "script")
+            SetScriptState(sp, job.value > 0.5f);
+         else if (mine)
+            SetScriptState(sp, true); // image / turn of a part shown by the script: shown
+         else
+         {
+            if (sp.visible)
+               SetBoolProp(sp.part, L"Visible", sp.startVisible);
+            if (sp.dropped)
+               SetBoolProp(sp.part, L"IsDropped", sp.startDropped);
+         }
+      }
+      // moved parts: as at the start (the game moves them), the turning one at the angle of the frame
+      for (const auto& [mp, v0] : sp.startMoved)
+         SetFloatProp(sp.part, mp, mine && job.kind == "script_rot" && mp == sp.spinProp ? job.value : v0);
+      if (!sp.imageProp.empty())
+         SetStringProp(sp.part, sp.imageProp, mine && job.kind == "script_img" && job.step >= 0 && job.step < (int)sp.images.size() ? sp.images[job.step] : sp.startImage);
+   }
    for (Light* light : s_lights)
       light->m_export2DIntensity = job.kind == "palla" ? -1.f : (job.kind == "luce" && light == job.part) ? light->m_d.m_intensity * light->m_d.m_intensity_scale : 0.f;
    // Flipper image: the linked decorations are placed by the baking, interpolated between their 'down' and 'up' states
@@ -734,6 +1158,18 @@ static void ResolveGroup(SpriteGroup& grp)
             for (size_t b = 1; b < grp.probes.size(); b += 2)
                for (int k = 0; k < 16; k++)
                   moved |= fabsf(grp.probes[a][i * 16 + k] - grp.probes[b][i * 16 + k]) > 1e-4f;
+         // ...and stays the same when the same state comes again (2026-11-28, every table): a decoration the script moves on
+         // its own (timer) changes between probes of the same state too, so it is not linked to this part (before, such a
+         // decoration was baked in the images of EVERY flipper, spinner and gate, making them huge)
+         bool selfMoving = false;
+         for (size_t a = 0; a + 2 < grp.probes.size(); a++)
+            for (int k = 0; k < 16; k++)
+               selfMoving |= fabsf(grp.probes[a][i * 16 + k] - grp.probes[a + 2][i * 16 + k]) > 1e-4f;
+         if (moved && selfMoving)
+         {
+            PLOGI << "Export2D: primitive '" << s_primitives[i]->GetName() << "' moves by itself (script), not linked to '" << grp.part->GetName() << "'";
+            continue;
+         }
          // Fallback: a primitive that moves during the baking and sits on the flipper pivot (script timers may miss the probes)
          if (!moved && flipper && i < s_everMoved.size() && s_everMoved[i])
          {
@@ -1186,6 +1622,116 @@ static bool BallFrameWhole(const nlohmann::json& list, int w, int h)
    return 0.9f < aspect && aspect < 1.1f && (float)std::min(w, h) >= 0.85f * (float)maxSide;
 }
 
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Package manifest (pacchetto.json, 2026-11-29, Pinball Editor 2D BAKE_PACKAGE_FORMAT.md version 1): size and SHA-256 of
+// every file of the final folder, so the plugin checks the bake before importing it. SHA-256 written here from the
+// FIPS 180-4 description (no library needed).
+static string Sha256File(const std::filesystem::path& p, uint64_t& size)
+{
+   static const uint32_t K[64] = { 0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98,
+      0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc,
+      0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351,
+      0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+      0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3,
+      0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2 };
+   uint32_t h[8] = { 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19 };
+   auto rotr = [](uint32_t x, int n) { return (x >> n) | (x << (32 - n)); };
+   auto block = [&](const uint8_t* b)
+   {
+      uint32_t w[64];
+      for (int i = 0; i < 16; i++)
+         w[i] = (uint32_t)b[i * 4] << 24 | (uint32_t)b[i * 4 + 1] << 16 | (uint32_t)b[i * 4 + 2] << 8 | (uint32_t)b[i * 4 + 3];
+      for (int i = 16; i < 64; i++)
+      {
+         const uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3), s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+         w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+      }
+      uint32_t a = h[0], bb = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
+      for (int i = 0; i < 64; i++)
+      {
+         const uint32_t t1 = hh + (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) + ((e & f) ^ (~e & g)) + K[i] + w[i];
+         const uint32_t t2 = (rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) + ((a & bb) ^ (a & c) ^ (bb & c));
+         hh = g; g = f; f = e; e = d + t1; d = c; c = bb; bb = a; a = t1 + t2;
+      }
+      h[0] += a; h[1] += bb; h[2] += c; h[3] += d; h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+   };
+   std::ifstream in(p, std::ios::binary);
+   size = 0;
+   std::vector<uint8_t> buf(1 << 20);
+   uint8_t rest[128];
+   size_t nrest = 0;
+   while (in)
+   {
+      in.read(reinterpret_cast<char*>(buf.data()), (std::streamsize)buf.size());
+      const size_t n = (size_t)in.gcount();
+      size += n;
+      size_t i = 0;
+      if (nrest)
+      {
+         while (nrest < 64 && i < n)
+            rest[nrest++] = buf[i++];
+         if (nrest == 64)
+         {
+            block(rest);
+            nrest = 0;
+         }
+      }
+      for (; i + 64 <= n; i += 64)
+         block(&buf[i]);
+      while (i < n)
+         rest[nrest++] = buf[i++];
+   }
+   const uint64_t bits = size * 8;
+   rest[nrest++] = 0x80;
+   if (nrest > 56)
+   {
+      while (nrest < 64)
+         rest[nrest++] = 0;
+      block(rest);
+      nrest = 0;
+   }
+   while (nrest < 56)
+      rest[nrest++] = 0;
+   for (int k = 7; k >= 0; k--)
+      rest[nrest++] = (uint8_t)(bits >> (k * 8));
+   block(rest);
+   char hex[65];
+   for (int i = 0; i < 8; i++)
+      snprintf(hex + i * 8, 9, "%08x", h[i]);
+   return string(hex, 64);
+}
+
+static bool WriteManifest(const std::filesystem::path& out)
+{
+   nlohmann::json files = nlohmann::json::object();
+   std::error_code ec;
+   for (const auto& de : std::filesystem::directory_iterator(out, ec))
+   {
+      if (!de.is_regular_file() || de.path().filename() == "pacchetto.json")
+         continue;
+      uint64_t size = 0;
+      const string sha = Sha256File(de.path(), size);
+      files[PathToUTF8(de.path().filename())] = { { "byte", size }, { "sha256", sha } };
+   }
+   char when[32];
+   const std::time_t now = std::time(nullptr);
+   std::strftime(when, sizeof(when), "%Y-%m-%dT%H:%M:%SZ", std::gmtime(&now));
+   nlohmann::json m;
+   m["schema"] = "pinball-editor-2d/bake";
+   m["versione_schema"] = 1;
+   m["creato"] = when;
+   const char* const mem = std::getenv("VPX_EXPORT2D_MEMORIA_MB");
+   // only the table file name and the program version: never a path of the PC
+   m["origine"] = { { "programma", "VPX (export 2D)" }, { "versione", VP_VERSION_STRING_POINTS_FULL }, { "profilo", mem && *mem ? string("memoria ") + mem + " MB" : string("predefinito") },
+      { "tavolo", g_pplayer ? PathToUTF8(std::filesystem::path(g_pplayer->m_ptable->m_filename).filename()) : string() } };
+   m["file"] = files;
+   std::ofstream f(out / "pacchetto.json", std::ios::trunc);
+   f << m.dump(2) << "\n";
+   PLOGI << "Export2D: manifest pacchetto.json with " << files.size() << " files";
+   return (bool)f;
+}
+
 // Table weight summary (PERF-007b, 2026-12-02): same counts and text as the CHECK of the Pinball Editor 2D, see Export2DWeight.h.
 // Reads the table (lights, flashers, collision shapes) and the baked parts; the plain logic is in Export2DWeight.h.
 static Export2DWeight::Result ComputeWeight(const nlohmann::json& parti, const int W, const int H, const double* const VP, const std::vector<uint8_t>& sopra)
@@ -1438,6 +1984,11 @@ static bool BakeFinal()
          height[i] = (float)p[2];
          dist[i] = empty[i] ? 1e9f : (float)sqrt((p[0] - cam[0]) * (p[0] - cam[0]) + (p[1] - cam[1]) * (p[1] - cam[1]) + (p[2] - cam[2]) * (p[2] - cam[2]));
       }
+   // Transparency map (2026-12-03): depth of the opaque top (static prepass, then the opaque parts at rest) and the
+   // see-through parts with their opacity, combined after the sprite lists are read
+   std::vector<float> depOpaque = dep;
+   std::vector<std::pair<string, float>> seeThrough; // depth file, opacity
+   bool haveOpaque = false;
 
    // Ball sprite (ours): steel sphere 128x128 with a soft edge
    std::vector<uint8_t> ball(128 * 128 * 4);
@@ -1487,7 +2038,7 @@ static bool BakeFinal()
       for (const auto& e : list["sprite"])
       {
          const int w = e.value("w", 0), h = e.value("h", 0);
-         if ((!w || !h) && IsState(e.value("tipo", ""s)))
+         if ((!w || !h) && (IsState(e.value("tipo", ""s)) || IsScriptKind(e.value("tipo", ""s))))
          {
             emptyStates.push_back(e); // state with nothing to show (target dropped, ring hidden): an empty frame
             continue;
@@ -1510,6 +2061,29 @@ static bool BakeFinal()
                   for (int k = 0; k < 3; k++)
                      refLin[((size_t)y * W + x) * 3 + k] = HalfToFloat(c[k]);
                }
+            continue;
+         }
+         if (e.value("tipo", ""s) == "trasparente_prof")
+         {
+            if (w == W && h == H)
+               seeThrough.emplace_back(e.value("file", ""s), e.value("valore", 1.f));
+            continue;
+         }
+         if (e.value("tipo", ""s) == "riposo_prof_opaca")
+         {
+            std::vector<uint8_t> rd;
+            if (w != W || h != H || !ReadBinary(s_folder / e.value("file", ""s), rd, N * 4))
+            {
+               PLOGE << "Export2D: opaque depth of the parts at rest missing or with a wrong size, no transparency map";
+               continue;
+            }
+            for (int y = 0; y < H; y++)
+               for (int x = 0; x < W; x++)
+               {
+                  const size_t i = (size_t)y * W + x;
+                  depOpaque[i] = std::min(depOpaque[i], reinterpret_cast<const float*>(rd.data())[(size_t)(bottom ? H - 1 - y : y) * W + x]);
+               }
+            haveOpaque = true;
             continue;
          }
          if (e.value("tipo", ""s) == "riposo_prof")
@@ -1595,6 +2169,111 @@ static bool BakeFinal()
       }
    }
 
+   // Flippers, spinners and gates = ONE full quality sprite each (owner 2026-11-28, D-030), the same rule for every table.
+   // The 2D game moves it: flippers turn around the real pivot, spinner plates and gate wires are squeezed across their
+   // axis (seen from above a plate turning on its axis gets thinner, then shows on the other side). Pivot and axis are
+   // projected here with the baking camera, so they match the baked pixels exactly.
+   std::map<string, nlohmann::json> spriteInfo; // part name -> pivot / axis / sense / minimum squeeze
+   {
+      auto projPx = [&VP, W, H](double x, double y, double z, double& px, double& py)
+      {
+         double q[4];
+         for (int k = 0; k < 4; k++)
+            q[k] = x * VP[k] + y * VP[4 + k] + z * VP[8 + k] + VP[12 + k];
+         px = (q[0] / q[3] + 1.0) * 0.5 * W;
+         py = (1.0 - q[1] / q[3]) * 0.5 * H;
+      };
+      PinTable* const t = g_pplayer->m_ptable;
+      std::vector<size_t> drop;
+      for (size_t n = 0; n < imgs.size(); n++)
+      {
+         const string kind = imgs[n].e.value("tipo", ""s), name = imgs[n].e.value("nome", ""s);
+         if ((kind != "flipper" && !IsMover(kind)) || imgs[n].e.value("passo", 0) != 0)
+            continue;
+         IEditable* part = nullptr;
+         for (IEditable* q : t->GetParts())
+            if (q->GetName() == name)
+               part = q;
+         if (!part)
+            continue;
+         nlohmann::json si;
+         if (kind == "flipper")
+         {
+            const Flipper* const f = static_cast<Flipper*>(part);
+            const double z = t->GetSurfaceHeight(f->m_d.m_szSurface, f->m_d.m_Center.x, f->m_d.m_Center.y);
+            double px, py, ax, ay, bx, by;
+            projPx(f->m_d.m_Center.x, f->m_d.m_Center.y, z, px, py);
+            // sense of the screen rotation for a growing VPX angle, with VPX's own rotation of the flipper mesh
+            const float a = imgs[n].e.value("valore", 0.f);
+            const Vertex3Ds d0 = Matrix3D::MatrixRotateZ(a).MultiplyVectorNoTranslate(Vertex3Ds(0.f, -100.f, 0.f));
+            const Vertex3Ds d1 = Matrix3D::MatrixRotateZ(a + 0.1f).MultiplyVectorNoTranslate(Vertex3Ds(0.f, -100.f, 0.f));
+            projPx(f->m_d.m_Center.x + d0.x, f->m_d.m_Center.y + d0.y, z, ax, ay);
+            projPx(f->m_d.m_Center.x + d1.x, f->m_d.m_Center.y + d1.y, z, bx, by);
+            const double s0 = atan2(ay - py, ax - px), s1 = atan2(by - py, bx - px);
+            double ds = s1 - s0;
+            while (ds > M_PI) ds -= 2.0 * M_PI;
+            while (ds < -M_PI) ds += 2.0 * M_PI;
+            si = { { "modo", "ruota" }, { "perno", { px, py } }, { "verso", ds / 0.1 } };
+         }
+         else
+         {
+            Vertex2D c;
+            float h, rot;
+            const char* surf;
+            if (part->GetItemType() == eItemSpinner)
+            {
+               const Spinner* const sp = static_cast<Spinner*>(part);
+               c = sp->m_d.m_vCenter; h = sp->m_d.m_height; rot = sp->m_d.m_rotation; surf = sp->m_d.m_szSurface.c_str();
+            }
+            else
+            {
+               const Gate* const g = static_cast<Gate*>(part);
+               c = g->m_d.m_vCenter; h = g->m_d.m_height; rot = g->m_d.m_rotation; surf = g->m_d.m_szSurface.c_str();
+            }
+            const double z = t->GetSurfaceHeight(surf, c.x, c.y) + h;
+            const Vertex3Ds u = Matrix3D::MatrixRotateZ(ANGTORAD(rot)).MultiplyVectorNoTranslate(Vertex3Ds(100.f, 0.f, 0.f));
+            double px, py, qx, qy;
+            projPx(c.x, c.y, z, px, py);
+            projPx(c.x + u.x, c.y + u.y, z, qx, qy);
+            const double l = std::max(1e-9, sqrt((qx - px) * (qx - px) + (qy - py) * (qy - py)));
+            const double ux = (qx - px) / l, uy = (qy - py) / l, nx = -uy, ny = ux;
+            // How far from the axis the part reaches across it (pixels): flat image vs image hanging at rest
+            auto reach = [&](const Img& im)
+            {
+               double r = 0.0;
+               for (int y = 0; y < im.h; y++)
+                  for (int x = 0; x < im.w; x++)
+                     if (im.px[((size_t)y * im.w + x) * 4 + 3] > 127)
+                        r = std::max(r, fabs((im.e.value("x", 0) + x + 0.5 - px) * nx + (im.y0 + y + 0.5 - py) * ny));
+               return r;
+            };
+            const double rFlat = reach(imgs[n]);
+            double rRest = 0.0;
+            for (size_t m = 0; m < imgs.size(); m++)
+               if (imgs[m].e.value("nome", ""s) == name && imgs[m].e.value("tipo", ""s) == kind && imgs[m].e.value("passo", 0) == 1)
+               {
+                  rRest = reach(imgs[m]);
+                  drop.push_back(m);
+               }
+            const double smin = rFlat > 0.0 ? std::clamp(rRest / rFlat, 0.02, 1.0) : 1.0;
+            si = { { "modo", "stringi" }, { "perno", { px, py } }, { "asse", { ux, uy } }, { "scala_min", smin } };
+         }
+         spriteInfo[name + "|" + kind] = si;
+      }
+      // Old bakes (frame series) or extra images: only the sprite image stays
+      for (size_t n = 0; n < imgs.size(); n++)
+      {
+         const string kind = imgs[n].e.value("tipo", ""s);
+         if ((kind == "flipper" || IsMover(kind)) && (imgs[n].e.value("passo", 0) != 0 || !spriteInfo.count(imgs[n].e.value("nome", ""s) + "|" + kind)))
+            drop.push_back(n);
+      }
+      std::sort(drop.begin(), drop.end());
+      drop.erase(std::unique(drop.begin(), drop.end()), drop.end());
+      for (size_t k = drop.size(); k-- > 0;)
+         imgs.erase(imgs.begin() + (std::ptrdiff_t)drop[k]);
+      PLOGI << "Export2D: " << spriteInfo.size() << " flippers / spinners / gates as one sprite each";
+   }
+
    // One ball image only (user test 27/11: the ball changed look while moving between the baked positions): the whole baked
    // ball nearest the middle of the table, cut to a clean disc (no table around it, soft edge) from the baking camera
    {
@@ -1657,48 +2336,74 @@ static bool BakeFinal()
       }
    }
 
-   // Atlas: shelves 2048 wide, tallest images first
-   constexpr int LARG = 2048;
+   // Atlas: pages of at most 2048 x 2048 (D-010, the limit of the Raspberry Pi 4 and of many phones), shelves, tallest
+   // images first. An image larger than a page is an error: never shrunk without saying it
+   constexpr int LARG = 2048, PAG = 2048;
    std::stable_sort(imgs.begin(), imgs.end(), [](const Img& a, const Img& b) { return a.h > b.h; });
-   std::vector<std::pair<int, int>> pos;
-   int ax = 0, ay = 0, rip = 0;
-   for (const Img& im : imgs)
+   struct Place { int page, x, y; };
+   std::vector<Place> pos;
+   std::vector<int> pageH;
    {
-      if (ax + im.w + 2 > LARG)
+      int page = 0, ax = 0, ay = 0, rip = 0;
+      pageH.push_back(1);
+      for (const Img& im : imgs)
       {
-         ax = 0;
-         ay += rip + 2;
-         rip = 0;
+         if (im.w > LARG || im.h > PAG)
+         {
+            PLOGE << "Export2D: image of '" << im.e.value("nome", ""s) << "' (" << im.w << " x " << im.h << ") larger than an atlas page " << LARG << " x " << PAG;
+            return false;
+         }
+         if (ax + im.w + 2 > LARG)
+         {
+            ax = 0;
+            ay += rip + 2;
+            rip = 0;
+         }
+         if (ay + im.h > PAG)
+         {
+            page++;
+            pageH.push_back(1);
+            ax = ay = rip = 0;
+         }
+         pos.push_back({ page, ax, ay });
+         ax += im.w + 2;
+         rip = std::max(rip, im.h);
+         pageH[page] = std::max(pageH[page], ay + rip);
       }
-      pos.push_back({ ax, ay });
-      ax += im.w + 2;
-      rip = std::max(rip, im.h);
    }
-   const int AH = std::max(ay + rip, 1);
-   std::vector<uint8_t> atlas((size_t)LARG * AH * 4, 0);
+   std::vector<std::vector<uint8_t>> atlas(pageH.size());
+   for (size_t k = 0; k < pageH.size(); k++)
+      atlas[k].assign((size_t)LARG * pageH[k] * 4, 0);
    std::vector<std::pair<string, string>> order;
    std::map<std::pair<string, string>, nlohmann::json> frames;
+   std::map<string, double> bytesByPart; // memory of the images of each part (budget report)
    for (size_t n = 0; n < imgs.size(); n++)
    {
       const Img& im = imgs[n];
+      const int AH = pageH[pos[n].page];
       for (int y = 0; y < im.h; y++)
-         memcpy(&atlas[((size_t)(pos[n].second + y) * LARG + pos[n].first) * 4], &im.px[(size_t)y * im.w * 4], (size_t)im.w * 4);
+         memcpy(&atlas[pos[n].page][((size_t)(pos[n].y + y) * LARG + pos[n].x) * 4], &im.px[(size_t)y * im.w * 4], (size_t)im.w * 4);
       nlohmann::json fr;
       fr["valore"] = im.e.value("valore", 0.f);
       fr["x"] = im.e.value("x", 0);
       fr["y"] = im.y0;
       fr["w"] = im.w;
       fr["h"] = im.h;
-      fr["u0"] = (double)pos[n].first / LARG;
-      fr["v0"] = (double)pos[n].second / AH;
-      fr["u1"] = (double)(pos[n].first + im.w) / LARG;
-      fr["v1"] = (double)(pos[n].second + im.h) / AH;
+      fr["pagina"] = pos[n].page;
+      fr["u0"] = (double)pos[n].x / LARG;
+      fr["v0"] = (double)pos[n].y / AH;
+      fr["u1"] = (double)(pos[n].x + im.w) / LARG;
+      fr["v1"] = (double)(pos[n].y + im.h) / AH;
       if (im.e.value("tipo", ""s) == "palla")
       {
          fr["bx"] = im.e.value("bx", 0.f);
          fr["by"] = im.e.value("by", 0.f);
       }
       const std::pair<string, string> key { im.e.value("nome", ""s), im.e.value("tipo", ""s) };
+      if (const auto it = spriteInfo.find(key.first + "|" + key.second); it != spriteInfo.end())
+         for (const auto& [k, v] : it->second.items())
+            fr[k] = v;
+      bytesByPart[key.second + " " + key.first] += (double)im.w * im.h * 4;
       if (!frames.count(key))
          order.push_back(key);
       frames[key].push_back(fr);
@@ -1707,7 +2412,7 @@ static bool BakeFinal()
    {
       const std::pair<string, string> key { e.value("nome", ""s), e.value("tipo", ""s) };
       if (frames.count(key)) // parts never visible are left out
-         frames[key].push_back({ { "valore", e.value("valore", 0.f) }, { "x", 0 }, { "y", 0 }, { "w", 0 }, { "h", 0 }, { "u0", 0 }, { "v0", 0 }, { "u1", 0 }, { "v1", 0 } });
+         frames[key].push_back({ { "valore", e.value("valore", 0.f) }, { "x", 0 }, { "y", 0 }, { "w", 0 }, { "h", 0 }, { "pagina", 0 }, { "u0", 0 }, { "v0", 0 }, { "u1", 0 }, { "v1", 0 } });
    }
    // Visible parts drawn by state with no pixel in any state (2026-12-02): completely behind other static parts in the baked
    // view (e.g. a bumper under a lamp and a sphere). Nothing of them can be seen, so no image is made; it is said in the log
@@ -1763,12 +2468,41 @@ static bool BakeFinal()
    std::vector<uint8_t> sopra = rgba;
    for (size_t i = 0; i < N; i++)
       sopra[i * 4 + 3] = (height[i] > soglia && !empty[i]) ? 255 : 0;
+   // The layer above the ball is erased under the images of moving parts (the live image replaces it), but NOT under the
+   // images of script parts that are HIDDEN at the start (2026-12-02): they are not there when the game starts, so the
+   // static surface they will cover must keep covering the ball (a reflection shown only on a hit had erased 37 323 px of a
+   // big disc: the ball rolled over it). The editor does the same on import (ImportaCottura._restituisci_sopra).
+   if (s_scriptParts.empty())
+      FindScriptParts();
+   std::set<string> hiddenAtStart;
+   for (const ScriptPart& sp : s_scriptParts)
+      if (sp.visible && !sp.startVisible)
+         hiddenAtStart.insert(sp.part->GetName());
+   size_t aboveBefore = 0, keptHidden = 0;
+   for (size_t i = 0; i < N; i++)
+      aboveBefore += sopra[i * 4 + 3] != 0;
    for (const Img& im : imgs)
       if (im.e.value("tipo", ""s) != "luce")
+      {
+         const bool keep = IsScriptKind(im.e.value("tipo", ""s)) && hiddenAtStart.count(im.e.value("nome", ""s));
          for (int y = 0; y < im.h; y++)
             for (int x = 0; x < im.w; x++)
                if (im.px[((size_t)y * im.w + x) * 4 + 3])
-                  sopra[((size_t)(im.y0 + y) * W + im.e.value("x", 0) + x) * 4 + 3] = 0;
+               {
+                  uint8_t& a = sopra[((size_t)(im.y0 + y) * W + im.e.value("x", 0) + x) * 4 + 3];
+                  if (keep)
+                     keptHidden += a != 0;
+                  else
+                     a = 0;
+               }
+      }
+   {
+      size_t aboveAfter = 0;
+      for (size_t i = 0; i < N; i++)
+         aboveAfter += sopra[i * 4 + 3] != 0;
+      PLOGI << "Export2D: layer above the ball: " << aboveBefore << " px before erasing under moving parts, " << aboveAfter << " after (" << keptHidden
+            << " px kept under " << hiddenAtStart.size() << " script parts hidden at the start)";
+   }
    const int bandRows = (int)std::lround(H * band);
    for (int y = 0; y < std::min(bandRows, H); y++)
       for (int x = 0; x < W; x++)
@@ -1783,18 +2517,133 @@ static bool BakeFinal()
          px[3] = 255;
       }
 
+   // Memory budget (owner 2026-11-28, D-030): the images the 2D game keeps in the graphics memory, summed and compared with
+   // the limit of the target device (VPX_EXPORT2D_MEMORIA_MB, profile of the device). Over the limit the export stops and
+   // says which parts weigh most: the quality is never lowered without telling it. Report: memoria.json (work folder)
+   {
+      const double MB = 1024.0 * 1024.0;
+      double tex = (double)N * 4 * 2 + 128.0 * 128 * 4; // fondo + sopra + palla
+      for (int h : pageH)
+         tex += !imgs.empty() ? (double)LARG * h * 4 : 0.0;
+      const double cpu = (double)N * 4 * 2; // distanza.bin + the CPU copy of the background (ball cover)
+      std::map<string, double> byKind;
+      for (const auto& [k, v] : bytesByPart)
+         byKind[k.substr(0, k.find(' '))] += v;
+      std::vector<std::pair<double, string>> heavy;
+      for (const auto& [k, v] : bytesByPart)
+         heavy.push_back({ v, k });
+      std::sort(heavy.rbegin(), heavy.rend());
+      double limit = 0.0;
+      if (const char* const v = std::getenv("VPX_EXPORT2D_MEMORIA_MB"); v && *v)
+         limit = std::atof(v);
+      nlohmann::json m;
+      m["formato_versione"] = 1;
+      m["immagini_mb"] = tex / MB;
+      m["cpu_mb"] = cpu / MB;
+      m["fondo_px"] = { W, H };
+      m["pagine_atlante"] = pageH.size();
+      m["pagina_max_px"] = { LARG, PAG };
+      m["limite_mb"] = limit;
+      m["dentro_il_limite"] = limit <= 0.0 || tex / MB <= limit;
+      for (const auto& [k, v] : byKind)
+         m["per_tipo_mb"][k] = v / MB;
+      for (size_t k = 0; k < heavy.size() && k < 20; k++)
+         m["pezzi_piu_pesanti"].push_back({ { "pezzo", heavy[k].second }, { "mb", heavy[k].first / MB } });
+      {
+         std::ofstream f(s_folder / "memoria.json", std::ios::trunc);
+         f << m.dump(2) << "\n";
+      }
+      PLOGI << "Export2D: memory of the 2D images " << tex / MB << " MB (" << pageH.size() << " atlas pages), CPU " << cpu / MB << " MB, limit " << (limit > 0.0 ? std::to_string(limit) + " MB" : "none"s);
+      if (limit > 0.0 && tex / MB > limit)
+      {
+         for (size_t k = 0; k < heavy.size() && k < 10; k++)
+            PLOGE << "Export2D: heavy part " << heavy[k].second << " " << heavy[k].first / MB << " MB";
+         PLOGE << "Export2D: OVER THE MEMORY LIMIT (" << tex / MB << " > " << limit << " MB): final folder not written, see memoria.json";
+         return false;
+      }
+      info["memoria_mb"] = tex / MB;
+   }
+
    // Write the final folder
    const std::filesystem::path out = FinalFolder();
    std::error_code ec;
    std::filesystem::create_directories(out, ec);
    bool ok = SavePng(out / "fondo.png", W, H, rgba.data()) && SavePng(out / "sopra.png", W, H, sopra.data()) && SavePng(out / "palla.png", 128, 128, ball.data());
-   if (!imgs.empty())
-      ok = ok && SavePng(out / "atlas.png", LARG, AH, atlas.data());
+   for (size_t k = 0; k < atlas.size() && !imgs.empty(); k++)
+      ok = ok && SavePng(out / (k ? "atlas_" + std::to_string(k) + ".png" : "atlas.png"s), LARG, pageH[k], atlas[k].data());
+   for (size_t k = atlas.size(); k < 64; k++) // pages of an older, larger export
+      std::filesystem::remove(out / ("atlas_" + std::to_string(k) + ".png"), ec);
    {
       std::ofstream f(out / "distanza.bin", std::ios::binary | std::ios::trunc);
       f.write(reinterpret_cast<const char*>(dist.data()), (std::streamsize)(N * sizeof(float)));
       ok = ok && (bool)f;
    }
+   // Transparency map (2026-12-03). distanza_opaca.bin: like distanza.bin, but only the opaque surfaces (the ball under
+   // it is hidden). trasparenza.bin: one byte per pixel, how much of the ball shows through the see-through parts that
+   // lie between distanza.bin and distanza_opaca.bin: 254 * product of (1 - opacity) over those parts, opacity = the
+   // material alpha VPX draws them with. 255 (only) where nothing covers the opaque top; 0 where something covers
+   // it that is not a known see-through part (hidden, as before). Not counted: transparency coming from image alpha.
+   int transparentPixels = 0;
+   std::filesystem::remove(out / "distanza_opaca.bin", ec);
+   std::filesystem::remove(out / "trasparenza.bin", ec);
+   if (haveOpaque && !seeThrough.empty())
+   {
+      std::vector<float> vis(N, 1.f);
+      std::vector<uint8_t> known(N, 0);
+      for (const auto& [file, opacity] : seeThrough)
+      {
+         std::vector<uint8_t> rd;
+         if (!ReadBinary(s_folder / file, rd, N * 4))
+         {
+            PLOGE << "Export2D: depth of a see-through part missing (" << file << "), skipped";
+            continue;
+         }
+         for (int y = 0; y < H; y++)
+            for (int x = 0; x < W; x++)
+            {
+               const size_t i = (size_t)y * W + x;
+               const float d = reinterpret_cast<const float*>(rd.data())[(size_t)(bottom ? H - 1 - y : y) * W + x];
+               if (d < depOpaque[i] - 1e-6f)
+               {
+                  vis[i] *= 1.f - opacity;
+                  known[i] = 1;
+               }
+            }
+      }
+      std::vector<float> distOpaque(N);
+      std::vector<uint8_t> trasp(N, 255);
+      for (int y = 0; y < H; y++)
+         for (int x = 0; x < W; x++)
+         {
+            const size_t i = (size_t)y * W + x;
+            if (depOpaque[i] >= 0.999999f)
+               distOpaque[i] = 1e9f;
+            else
+            {
+               double p[3];
+               point(x, y, gl ? depOpaque[i] * 2.0 - 1.0 : (double)depOpaque[i], p);
+               distOpaque[i] = (float)sqrt((p[0] - cam[0]) * (p[0] - cam[0]) + (p[1] - cam[1]) * (p[1] - cam[1]) + (p[2] - cam[2]) * (p[2] - cam[2]));
+            }
+            if (dist[i] < distOpaque[i] - 0.5f) // something in front of the opaque top
+            {
+               trasp[i] = known[i] ? (uint8_t)std::lround(std::clamp(vis[i], 0.f, 1.f) * 254.f) : 0;
+               transparentPixels += known[i] && trasp[i] > 0;
+            }
+         }
+      {
+         std::ofstream f(out / "distanza_opaca.bin", std::ios::binary | std::ios::trunc);
+         f.write(reinterpret_cast<const char*>(distOpaque.data()), (std::streamsize)(N * sizeof(float)));
+         ok = ok && (bool)f;
+      }
+      {
+         std::ofstream f(out / "trasparenza.bin", std::ios::binary | std::ios::trunc);
+         f.write(reinterpret_cast<const char*>(trasp.data()), (std::streamsize)N);
+         ok = ok && (bool)f;
+      }
+      PLOGI << "Export2D: transparency map written (" << seeThrough.size() << " see-through parts, " << transparentPixels << " pixels where the ball shows through)";
+   }
+   else
+      PLOGI << "Export2D: no transparency map (" << (haveOpaque ? "no see-through parts" : "opaque depth not baked") << ")";
    nlohmann::json j;
    j["formato_versione"] = 1;
    j["larghezza"] = W;
@@ -1804,6 +2653,8 @@ static bool BakeFinal()
    j["inv_vp"] = std::vector<double>(inv, inv + 16);
    j["z_vicino"] = gl ? -1.0 : 0.0;
    j["fascia_alto"] = band;
+   if (transparentPixels > 0)
+      j["trasparenza"] = { { "file", "trasparenza.bin" }, { "distanza_opaca", "distanza_opaca.bin" }, { "byte_pixel", 1 }, { "pezzi", seeThrough.size() }, { "pixel", transparentPixels } };
    {
       // Screen layout chosen in Export 2D > Screen & Framing: embedded backglass / score view as parts (0..1) of the whole
       // screen, so the game puts them in the same place on any screen size (and keeps proportions with side bars)
@@ -1826,14 +2677,416 @@ static bool BakeFinal()
    j["parti"] = parti;
    if (!hidden.empty())
       j["parti_nascoste"] = hidden;
+   j["pagine_atlante"] = pageH.size();
    {
       std::ofstream f(out / "play2d.json", std::ios::trunc);
       f << j.dump(2) << "\n";
       ok = ok && (bool)f;
    }
    ok = ok && WriteWeight(out, parti, W, H, VP, sopra);
+   ok = ok && WriteEditorInfo(out);
+   ok = ok && WriteManifest(out); // last: it lists the files written above
    PLOGI << "Export2D: final 2D folder " << (ok ? "written to " : "NOT written (error) to ") << PathToUTF8(out) << " (" << imgs.size() << " images of " << parti.size() << " parts)";
    return ok;
+}
+
+// Pinball Editor 2D information (editor2d.json, 2026-11-28): a separate file that only the editor reads (the 2D player never
+// opens it, so the usual export for phones and Raspberry is unchanged). It tells the editor how the table really behaves
+// in VPX: the ball radius used in play (scripts can change it) and the exact static collision shapes with their height
+// range (walls, rubbers, posts, ramp and wall floors), so the editor can rebuild the physics as VPX has it.
+// Whole table export (format 3, 2026-11-28): every script property of every part, read through the part's own script
+// interface with the list generated from the GPL part headers (Export2DProps.inc, genera_export2d_proprieta.py), plus the shape points and the materials.
+// Same code for every table: the editor takes what it needs, no new VPX build for each new detail. Values only.
+#include "Export2DProps.inc"
+
+static nlohmann::json Colore(COLORREF c) { return { (int)(c & 0xFF), (int)((c >> 8) & 0xFF), (int)((c >> 16) & 0xFF) }; }
+
+static nlohmann::json Proprieta(IDispatch* d, const wchar_t* const* nomi)
+{
+   nlohmann::json o = nlohmann::json::object();
+   if (!d || !nomi)
+      return o;
+   for (const wchar_t* const* n = nomi; *n; n++)
+   {
+      DISPID id;
+      LPOLESTR nome = const_cast<LPOLESTR>(*n);
+      if (FAILED(d->GetIDsOfNames(IID_NULL, &nome, 1, 0, &id)))
+         continue;
+      DISPPARAMS nessuno = { nullptr, nullptr, 0, 0 };
+      VARIANT v;
+      VariantInit(&v);
+      if (FAILED(d->Invoke(id, IID_NULL, 0, DISPATCH_PROPERTYGET, &nessuno, &v, nullptr, nullptr)))
+         continue;
+      const string k = MakeString(*n);
+      switch (V_VT(&v))
+      {
+      case VT_BOOL: o[k] = V_BOOL(&v) != VARIANT_FALSE; break;
+      case VT_I1: o[k] = (int)V_I1(&v); break;
+      case VT_UI1: o[k] = (int)V_UI1(&v); break;
+      case VT_I2: o[k] = (int)V_I2(&v); break;
+      case VT_UI2: o[k] = (int)V_UI2(&v); break;
+      case VT_I4: o[k] = (int64_t)V_I4(&v); break;
+      case VT_UI4: o[k] = (int64_t)V_UI4(&v); break;
+      case VT_INT: o[k] = (int64_t)V_INT(&v); break;
+      case VT_UINT: o[k] = (int64_t)V_UINT(&v); break;
+      case VT_R4: o[k] = V_R4(&v); break;
+      case VT_R8: o[k] = V_R8(&v); break;
+      case VT_BSTR: o[k] = MakeString(V_BSTR(&v)); break;
+      default: break; // objects and lists (balls, collections): not values
+      }
+      // only texts are freed here: objects may come back empty (no ball captured) and clearing them would crash
+      if (V_VT(&v) == VT_BSTR)
+         SysFreeString(V_BSTR(&v));
+   }
+   return o;
+}
+
+static const wchar_t* const* NomiDi(ItemTypeEnum it)
+{
+   switch (it)
+   {
+   case eItemSurface: return PROPS_Surface;
+   case eItemFlipper: return PROPS_Flipper;
+   case eItemTimer: return PROPS_Timer;
+   case eItemPlunger: return PROPS_Plunger;
+   case eItemTextbox: return PROPS_Textbox;
+   case eItemBumper: return PROPS_Bumper;
+   case eItemTrigger: return PROPS_Trigger;
+   case eItemLight: return PROPS_Light;
+   case eItemKicker: return PROPS_Kicker;
+   case eItemDecal: return PROPS_Decal;
+   case eItemGate: return PROPS_Gate;
+   case eItemSpinner: return PROPS_Spinner;
+   case eItemRamp: return PROPS_Ramp;
+   case eItemDispReel: return PROPS_DispReel;
+   case eItemLightSeq: return PROPS_LightSeq;
+   case eItemPrimitive: return PROPS_Primitive;
+   case eItemFlasher: return PROPS_Flasher;
+   case eItemRubber: return PROPS_Rubber;
+   case eItemHitTarget: return PROPS_HitTarget;
+   case eItemPartGroup: return PROPS_PartGroup;
+   default: return nullptr;
+   }
+}
+
+static nlohmann::json Punti(const DragPointCurve& c)
+{
+   nlohmann::json a = nlohmann::json::array();
+   for (const auto& dp : c.GetPoints())
+   {
+      nlohmann::json q = { { "p", { dp->GetX(), dp->GetY(), dp->GetZ(), dp->GetCalcHeight() } } };
+      if (dp->IsSmooth())
+         q["liscio"] = true;
+      if (dp->m_slingshot)
+         q["fionda"] = true;
+      a.push_back(q);
+   }
+   return a;
+}
+
+static nlohmann::json DumpParts(PinTable* t)
+{
+   static const char* const TIPI[] = { "muro", "paletta", "timer", "molla", "testo", "bumper", "sensore", "luce", "kicker", "decalcomania",
+      "cancello", "spinner", "rampa", "tavolo", "centro_luce", "punto", "collezione", "rullo", "sequenza_luci", "primitiva", "flasher",
+      "gomma", "bersaglio", "palla", "gruppo" };
+   nlohmann::json all = nlohmann::json::array();
+   for (IEditable* part : t->GetParts())
+   {
+      const ItemTypeEnum it = part->GetItemType();
+      nlohmann::json e;
+      e["nome"] = part->GetName();
+      e["tipo"] = (uint32_t)it < sizeof(TIPI) / sizeof(TIPI[0]) ? TIPI[it] : "altro";
+      e["proprieta"] = Proprieta(part->GetIScriptable() ? part->GetIScriptable()->GetIDispatch() : nullptr, NomiDi(it));
+      const DragPointCurve* c = nullptr;
+      switch (it)
+      {
+      case eItemRamp: c = &static_cast<const Ramp*>(part)->m_curve; break;
+      case eItemSurface: c = &static_cast<const Surface*>(part)->m_curve; break;
+      case eItemRubber: c = &static_cast<const Rubber*>(part)->m_curve; break;
+      case eItemTrigger: c = &static_cast<const Trigger*>(part)->m_curve; break;
+      case eItemLight: c = &static_cast<const Light*>(part)->m_curve; break;
+      case eItemFlasher: c = &static_cast<const Flasher*>(part)->m_curve; break;
+      default: break;
+      }
+      if (c)
+         e["punti"] = Punti(*c);
+      if (it == eItemFlipper) // values the script does not show
+      {
+         const FlipperData& d = static_cast<const Flipper*>(part)->m_d;
+         e["interno"] = { { "lunghezza_min_max", { d.m_FlipperRadiusMin, d.m_FlipperRadiusMax } }, { "fisica_propria", d.m_OverridePhysics } };
+      }
+      all.push_back(e);
+   }
+   return all;
+}
+
+static nlohmann::json DumpMaterials(PinTable* t)
+{
+   nlohmann::json a = nlohmann::json::array();
+   for (const Material* m : t->GetMaterialList())
+      a.push_back({ { "nome", m->m_name }, { "elasticita", m->m_fElasticity }, { "caduta_elasticita", m->m_fElasticityFalloff },
+         { "attrito", m->m_fFriction }, { "dispersione_gradi", m->m_fScatterAngle }, { "colore", Colore(m->m_cBase) },
+         { "opacity", m->m_fOpacity }, { "opacity_attiva", m->m_bOpacityActive } });
+   return a;
+}
+
+static bool WriteEditorInfo(const std::filesystem::path& out)
+{
+   nlohmann::json j;
+   j["formato_editor"] = 3;
+   float radius = DEFAULT_BALL_SIZE;
+   for (const Ball* b : g_pplayer->m_vball)
+      if (b && b != s_bakeBall)
+         radius = b->GetRadius();
+   float ballMass = 1.f;
+   for (const Ball* b : g_pplayer->m_vball)
+      if (b && b != s_bakeBall)
+         ballMass = b->m_hitBall.m_d.m_mass;
+   j["pallina"] = { { "raggio", radius }, { "massa", ballMass } };
+   // Physics values in play (format 2, 2026-11-28): only the numbers the table uses, so the editor can set its own engine
+   // the same way. Units: VPX units (VPU, 50 VPU = 1 1/16 inch ball) and VPX time (VPT = 10 ms); angles in degrees.
+   {
+      PinTable* const t = g_pplayer->m_ptable;
+      const bool ovr = t->m_overridePhysics != 0;
+      const Vertex3Ds& g = g_pplayer->m_physics->GetGravity();
+      nlohmann::json fis;
+      fis["unita"] = { { "lunghezza", "VPU" }, { "tempo", "VPT=10ms" }, { "vpu_per_mm", 50.0 / 26.9875 } };
+      fis["pendenza_gradi"] = lerp(ovr ? t->m_fOverrideMinSlope : t->m_angletiltMin, ovr ? t->m_fOverrideMaxSlope : t->m_angletiltMax, t->m_globalDifficulty);
+      fis["gravita_forza"] = ovr ? t->m_fOverrideGravityConstant : t->m_Gravity;
+      fis["gravita_terra"] = GRAVITYCONST;
+      fis["gravita"] = { g.x, g.y, g.z };
+      fis["difficolta"] = t->m_globalDifficulty;
+      // 2026-11-28 (D-031): what the Godot rewrite of the VPX physics needs to run the same way
+      fis["profilo_fisico"] = g_pplayer->m_physics->GetPhysicProfile() == PhysicProfile::V10_9 ? "10.9" : "10.8";
+      fis["dispersione_dura_gradi"] = RADTOANG(c_hardScatter);
+      fis["vetro"] = { t->m_glassTopHeight, t->m_glassBottomHeight };
+      fis["piano_implicito"] = g_pplayer->m_physics->IsPlayfieldImplicit();
+      fis["piano"] = { { "attrito", ovr ? t->m_fOverrideContactFriction : t->m_friction }, { "elasticita", ovr ? t->m_fOverrideElasticity : t->m_elasticity },
+         { "caduta_elasticita", ovr ? t->m_fOverrideElasticityFalloff : t->m_elasticityFalloff }, { "dispersione_gradi", ovr ? t->m_fOverrideScatterAngle : t->m_scatter } };
+      nlohmann::json palette = nlohmann::json::array(), bumper = nlohmann::json::array(), fionde = nlohmann::json::array(), molle = nlohmann::json::array();
+      for (const HitObject* ho : g_pplayer->m_physics->GetHitObjects())
+      {
+         if (!ho || !ho->m_editable)
+            continue;
+         if (ho->GetType() == eFlipper)
+         {
+            const FlipperMoverObject& m = static_cast<const HitFlipper*>(ho)->m_flipperMover;
+            const Flipper* const f = m.m_pflipper;
+            const bool fo = f->m_d.m_OverridePhysics || (t->m_overridePhysicsFlipper && ovr);
+            palette.push_back({ { "parte", f->GetName() }, { "centro", { m.m_hitcircleBase.center.x, m.m_hitcircleBase.center.y } },
+               { "raggio_base", m.m_hitcircleBase.radius }, { "raggio_punta", m.m_endradius }, { "lunghezza", m.m_flipperradius },
+               { "angolo_inizio", RADTOANG(m.m_angleStart) }, { "angolo_fine", RADTOANG(m.m_angleEnd) },
+               { "forza", m.GetStrength() }, { "ritorno", m.GetReturnRatio() }, { "massa", m.GetMass() },
+               { "elasticita", ho->m_elasticity }, { "caduta_elasticita", ho->m_elasticityFalloff }, { "attrito", ho->m_friction },
+               { "dispersione_gradi", RADTOANG(ho->m_scatter) }, { "salita_bobina", fo ? f->m_d.m_OverrideCoilRampUp : f->m_d.m_rampUp },
+               { "smorzamento_fine", fo ? f->m_d.m_OverrideTorqueDamping : f->m_d.m_torqueDamping },
+               { "angolo_smorzamento", fo ? f->m_d.m_OverrideTorqueDampingAngle : f->m_d.m_torqueDampingAngle } });
+         }
+         else if (ho->GetType() == eCircle && ho->m_editable->GetItemType() == eItemBumper && ho->m_enabled)
+         {
+            const Bumper* const b = static_cast<const Bumper*>(ho->m_editable);
+            bumper.push_back({ { "parte", b->GetName() }, { "forza", b->m_d.m_force }, { "soglia", ho->m_threshold }, { "dispersione_gradi", RADTOANG(ho->m_scatter) } });
+         }
+         else if (ho->GetType() == eLineSegSlingshot && ho->m_enabled)
+         {
+            const LineSegSlingshot* const l = static_cast<const LineSegSlingshot*>(ho);
+            fionde.push_back({ { "parte", ho->m_editable->GetName() }, { "p", { l->v1.x, l->v1.y, l->v2.x, l->v2.y } }, { "forza", l->m_force }, { "soglia", ho->m_threshold } });
+         }
+      }
+      for (IEditable* part : t->GetParts())
+         if (part->GetItemType() == eItemPlunger)
+         {
+            const Plunger* const pl = static_cast<const Plunger*>(part);
+            molle.push_back({ { "parte", part->GetName() }, { "velocita_lancio", pl->m_d.m_speedFire }, { "forza_meccanica", pl->m_d.m_mechStrength },
+               { "corsa", pl->m_d.m_stroke }, { "riposo", pl->m_d.m_parkPosition }, { "trasferimento", pl->m_d.m_momentumXfer },
+               { "dispersione_velocita", pl->m_d.m_scatterVelocity }, { "automatica", pl->m_d.m_autoPlunger } });
+         }
+      fis["palette"] = palette;
+      fis["bumper"] = bumper;
+      fis["fionde"] = fionde;
+      fis["molle"] = molle;
+      j["fisica"] = fis;
+   }
+   nlohmann::json urti = nlohmann::json::array();
+   for (const HitObject* ho : g_pplayer->m_physics->GetHitObjects())
+   {
+      if (!ho || !ho->m_editable || !ho->m_enabled)
+         continue;
+      const string& name = ho->m_editable->GetName();
+      const ItemTypeEnum it = ho->m_editable->GetItemType();
+      nlohmann::json u;
+      u["parte"] = name;
+      u["z"] = { ho->m_hitBBox.zlow, ho->m_hitBBox.zhigh };
+      u["elasticita"] = ho->m_elasticity;
+      u["attrito"] = ho->m_friction;
+      if (ho->m_elasticityFalloff != 0.f)
+         u["caduta_elasticita"] = ho->m_elasticityFalloff;
+      if (ho->m_scatter != 0.f)
+         u["dispersione_gradi"] = RADTOANG(ho->m_scatter);
+      switch (ho->GetType())
+      {
+      case eLineSeg:
+      case eLineSegSlingshot:
+      {
+         const LineSeg* l = static_cast<const LineSeg*>(ho);
+         u["tipo"] = ho->GetType() == eLineSegSlingshot ? "fionda" : "linea";
+         u["p"] = { l->v1.x, l->v1.y, l->v2.x, l->v2.y };
+         break;
+      }
+      case eCircle:
+      {
+         const HitCircle* c = static_cast<const HitCircle*>(ho);
+         u["tipo"] = "cerchio";
+         u["p"] = { c->center.x, c->center.y, c->radius };
+         break;
+      }
+      case eJoint:
+      {
+         const HitLineZ* z = static_cast<const HitLineZ*>(ho);
+         u["tipo"] = "punto";
+         u["p"] = { z->m_xy.x, z->m_xy.y };
+         break;
+      }
+      case eTriangle:
+      {
+         // floors (ramps, walls) and the sides of solid meshes (rubbers, primitives used as walls)
+         const HitTriangle* t = static_cast<const HitTriangle*>(ho);
+         if (t->m_normal.z >= 0.5f && (it == eItemRamp || it == eItemSurface))
+            u["tipo"] = "pavimento";
+         else if (fabsf(t->m_normal.z) < 0.5f && (it == eItemRubber || it == eItemPrimitive || it == eItemRamp))
+            u["tipo"] = "parete";
+         else
+            continue;
+         u["p"] = { t->m_rgv[0].x, t->m_rgv[0].y, t->m_rgv[0].z, t->m_rgv[1].x, t->m_rgv[1].y, t->m_rgv[1].z, t->m_rgv[2].x, t->m_rgv[2].y, t->m_rgv[2].z };
+         break;
+      }
+      default: continue;
+      }
+      urti.push_back(u);
+   }
+   j["urti"] = urti;
+   // Every other collision shape (format 3): wires of the wire ramps, polygons, moving parts, sensors... with its box
+   nlohmann::json altri = nlohmann::json::array();
+   static const char* const OT[] = { "nulla", "punto3d", "linea", "fionda", "punto", "cerchio", "paletta", "molla", "spinner", "palla",
+      "poligono", "triangolo", "piano", "filo", "cancello", "testo", "rullo", "sequenza_luci", "primitiva", "bersaglio", "sensore", "kicker" };
+   for (const HitObject* ho : g_pplayer->m_physics->GetHitObjects())
+   {
+      if (!ho)
+         continue;
+      const int ot = ho->GetType();
+      nlohmann::json u;
+      u["parte"] = ho->m_editable ? ho->m_editable->GetName() : string();
+      u["tipo"] = ot >= 0 && ot < (int)(sizeof(OT) / sizeof(OT[0])) ? OT[ot] : "altro";
+      u["attivo"] = ho->m_enabled;
+      u["box"] = { ho->m_hitBBox.left, ho->m_hitBBox.top, ho->m_hitBBox.zlow, ho->m_hitBBox.right, ho->m_hitBBox.bottom, ho->m_hitBBox.zhigh };
+      u["elasticita"] = ho->m_elasticity;
+      u["caduta_elasticita"] = ho->m_elasticityFalloff;
+      u["attrito"] = ho->m_friction;
+      u["dispersione_gradi"] = RADTOANG(ho->m_scatter);
+      u["soglia"] = ho->m_threshold;
+      u["eventi"] = ho->m_fe; // the shape fires hit events (drop targets: only the front hit plane does)
+      // Role of the shape in VPX (m_ObjType, 2026-11-28 D-031): it changes the physics (sensors, kickers, targets, primitives)
+      static const char* const RUOLO[] = { "nulla", "punto3d", "linea", "fionda", "punto", "cerchio", "paletta", "molla", "spinner", "palla",
+         "poligono", "triangolo", "piano", "filo", "cancello", "testo", "rullo", "sequenza_luci", "primitiva", "bersaglio", "sensore", "kicker" };
+      u["ruolo"] = (int)ho->m_ObjType >= 0 && (int)ho->m_ObjType < (int)(sizeof(RUOLO) / sizeof(RUOLO[0])) ? RUOLO[(int)ho->m_ObjType] : "altro";
+      if (ot == eTrigger)
+      {
+         // sensors are line segments or circles (TriggerLineSeg / TriggerHitCircle): their geometry, as for the others
+         if (const LineSeg* const l = dynamic_cast<const LineSeg*>(ho))
+            u["p"] = { l->v1.x, l->v1.y, l->v2.x, l->v2.y };
+         else if (const HitCircle* const c = dynamic_cast<const HitCircle*>(ho))
+            u["p"] = { c->center.x, c->center.y, c->radius };
+      }
+      if (ot == e3DLine)
+      {
+         const HitLine3D* l = static_cast<const HitLine3D*>(ho);
+         u["p"] = { l->GetV1().x, l->GetV1().y, l->GetV1().z, l->GetV2().x, l->GetV2().y, l->GetV2().z };
+      }
+      else if (ot == e3DPoly)
+      {
+         const Hit3DPoly* q = static_cast<const Hit3DPoly*>(ho);
+         nlohmann::json pp = nlohmann::json::array();
+         for (int i = 0; i < q->GetVertexCount(); i++)
+            pp.push_back({ q->GetVertices()[i].x, q->GetVertices()[i].y, q->GetVertices()[i].z });
+         u["p"] = pp;
+         u["normale"] = { q->GetNormal().x, q->GetNormal().y, q->GetNormal().z };
+      }
+      else if (ot == eTriangle)
+      {
+         const HitTriangle* q = static_cast<const HitTriangle*>(ho);
+         u["p"] = { q->m_rgv[0].x, q->m_rgv[0].y, q->m_rgv[0].z, q->m_rgv[1].x, q->m_rgv[1].y, q->m_rgv[1].z, q->m_rgv[2].x, q->m_rgv[2].y, q->m_rgv[2].z };
+         u["normale"] = { q->m_normal.x, q->m_normal.y, q->m_normal.z };
+      }
+      else if (ot == eLineSeg || ot == eLineSegSlingshot)
+      {
+         const LineSeg* l = static_cast<const LineSeg*>(ho);
+         u["p"] = { l->v1.x, l->v1.y, l->v2.x, l->v2.y };
+      }
+      else if (ot == eCircle)
+      {
+         const HitCircle* c = static_cast<const HitCircle*>(ho);
+         u["p"] = { c->center.x, c->center.y, c->radius };
+      }
+      else if (ot == eJoint)
+      {
+         const HitLineZ* z = static_cast<const HitLineZ*>(ho);
+         u["p"] = { z->m_xy.x, z->m_xy.y };
+      }
+      altri.push_back(u);
+   }
+   j["urti_tutti"] = altri;
+   // Parts the table script changes (2026-11-29): which properties, and their state at the start of the game. The images
+   // of the shown / hidden ones are in the sprites («tipo» script, valore 0 hidden, 1 shown)
+   {
+      if (s_scriptParts.empty())
+         FindScriptParts();
+      nlohmann::json ps = nlohmann::json::array();
+      for (const ScriptPart& sp : s_scriptParts)
+      {
+         nlohmann::json pr = nlohmann::json::array();
+         if (sp.visible)
+            pr.push_back("Visible");
+         if (sp.dropped)
+            pr.push_back("IsDropped");
+         if (sp.collidable)
+            pr.push_back("Collidable");
+         nlohmann::json q = { { "nome", sp.part->GetName() }, { "proprieta", pr }, { "visibile", sp.startVisible }, { "abbassato", sp.startDropped },
+            { "solido", sp.startCollidable } };
+         // 2026-12-01: what the script moves (start values), image names it writes, the part's turning axis and pivot
+         if (!sp.moved.empty())
+         {
+            nlohmann::json mv = nlohmann::json::object();
+            for (const auto& [mp, v0] : sp.startMoved)
+               mv[mp] = v0;
+            q["mosso"] = mv;
+            if (!sp.spinProp.empty())
+               q["gira"] = sp.spinProp;
+         }
+         if (!sp.images.empty())
+         {
+            q["immagini"] = sp.images;
+            q["immagine_proprieta"] = sp.imageProp;
+            q["immagine_avvio"] = sp.startImage;
+         }
+         if (sp.part->GetItemType() == eItemPrimitive)
+         {
+            const Vertex3Ds& pp = static_cast<Primitive*>(sp.part)->m_d.m_vPosition;
+            q["perno"] = { pp.x, pp.y, pp.z };
+         }
+         ps.push_back(q);
+      }
+      j["pezzi_script"] = ps;
+   }
+   {
+      PinTable* const t = g_pplayer->m_ptable;
+      j["tavolo"] = { { "proprieta", Proprieta(t->GetIDispatch(), PROPS_PinTable) }, { "bordi", { t->m_left, t->m_top, t->m_right, t->m_bottom } } };
+      j["elementi"] = DumpParts(t);
+      j["materiali"] = DumpMaterials(t);
+   }
+   std::ofstream f(out / "editor2d.json", std::ios::trunc);
+   f << j.dump() << "\n";
+   PLOGI << "Export2D: editor information written (" << urti.size() << " collision shapes, ball radius " << radius << ")";
+   return (bool)f;
 }
 
 static void FinishSprites()
@@ -1854,6 +3107,13 @@ static void FinishSprites()
    s_drawn.clear();
    for (Light* light : s_lights)
       light->m_export2DIntensity = -1.f;
+   for (const ScriptPart& sp : s_scriptParts)
+   {
+      if (sp.visible)
+         SetBoolProp(sp.part, L"Visible", sp.startVisible);
+      if (sp.dropped)
+         SetBoolProp(sp.part, L"IsDropped", sp.startDropped);
+   }
    PLOGI << "Export2D: sprites saved (" << s_jobs.size() << ")";
    if (g_pplayer)
       g_pplayer->SetCloseState(Player::CS_CLOSE_APP);
@@ -1865,7 +3125,41 @@ bool ForceDepthWrite() { return s_forceDepth; }
 
 bool IsBakingLight() { return s_onlyPart != nullptr && s_onlyPart->GetItemType() == eItemLight; }
 
-bool SkipPart(IEditable* part) { return s_onlyPart != nullptr && std::find(s_drawn.begin(), s_drawn.end(), part) == s_drawn.end(); }
+// Parts entirely ABOVE THE GLASS of the table (2026-11-28): a VR room (roof, walls), a topper or a cabinet top are not
+// part of the playfield picture. Seen from the front view used for the editor and the 2D game (flat, from above) the
+// roof of a VR room covered the whole table (seen on a study table). Same rule for every table: lowest point of the part's
+// bounding vertices higher than the top of the glass -> never drawn while baking.
+static std::unordered_map<const IEditable*, bool> s_aboveGlass;
+static bool AboveGlass(IEditable* part)
+{
+   const auto it = s_aboveGlass.find(part);
+   if (it != s_aboveGlass.end())
+      return it->second;
+   bool above = false;
+   if (g_pplayer && g_pplayer->m_ptable && part->GetItemType() != eItemBall)
+   {
+      vector<Vertex3Ds> bounds;
+      part->GetBoundingVertices(bounds, nullptr);
+      if (!bounds.empty())
+      {
+         float zmin = FLT_MAX;
+         for (const Vertex3Ds& v : bounds)
+            zmin = std::min(zmin, v.z);
+         above = zmin > std::max(g_pplayer->m_ptable->m_glassTopHeight, g_pplayer->m_ptable->m_glassBottomHeight);
+         if (above)
+            PLOGI << "Export2D: '" << part->GetName() << "' is above the glass (lowest point " << zmin << "), not baked";
+      }
+   }
+   s_aboveGlass[part] = above;
+   return above;
+}
+
+bool SkipPart(IEditable* part)
+{
+   if (s_enabled == 1 && AboveGlass(part))
+      return true;
+   return s_onlyPart != nullptr && std::find(s_drawn.begin(), s_drawn.end(), part) == s_drawn.end();
+}
 
 // Step 'misura' (Export 2D > Screen & Framing > Fit): the playfield fills the screen width, its bottom on the bottom edge
 // and its top right under the wanted band (0 = the table takes the whole height, the backglass goes over its top). The
@@ -2018,7 +3312,7 @@ void BeforeRender()
       }
       const SpriteJob& job = s_jobs[s_jobIdx];
       SpriteGroup& grp = s_groups[job.group];
-      s_forceDepth = job.kind == "riposo" && job.step == 1;
+      s_forceDepth = (job.kind == "riposo" && job.step == 1) || job.kind == "trasparente";
       if (job.step == 0 && (job.kind == "flipper" || IsMover(job.kind)))
          ResolveGroup(grp);
       if (job.kind == "palla")
@@ -2042,6 +3336,8 @@ void BeforeRender()
                continue;
             if ((t == eItemBumper || t == eItemHitTarget || t == eItemPlunger || t == eItemTrigger) && s_stateRest.count(part))
                continue; // drawn by state
+            if (const ScriptPart* sp = ScriptPartOf(part); sp && (sp->visible || sp->dropped || !sp->moved.empty() || !sp->images.empty()))
+               continue; // shown / hidden / moved / image changed by the script: its own images
             bool linked = false;
             for (size_t i = 0; i < s_primitives.size(); i++)
                if (s_primitives[i] == part && i < s_everMoved.size() && s_everMoved[i])
@@ -2054,8 +3350,16 @@ void BeforeRender()
          }
          PLOGI << "Export2D: rest layer with " << grp.drawn.size() << " parts";
       }
-      if (IsState(job.kind))
+      if (IsState(job.kind) || IsScriptKind(job.kind))
          grp.drawn = { job.part };
+      if (job.kind == "trasparente")
+      {
+         // Only a part frozen in the rest layer (a moving or script part has its own images): otherwise nothing to draw
+         const std::vector<IEditable*>* const rest = s_restGroup >= 0 ? &s_groups[s_restGroup].drawn : nullptr;
+         grp.drawn.clear();
+         if (rest && std::find(rest->begin(), rest->end(), job.part) != rest->end())
+            grp.drawn = { job.part };
+      }
       if (job.kind == "luce" || job.kind == "luce_rif")
       {
          grp.drawn.clear();
@@ -2069,6 +3373,10 @@ void BeforeRender()
       }
       s_onlyPart = job.part;
       s_drawn = job.step < 0 ? std::vector<IEditable*> { job.part } : grp.drawn;
+      if (job.kind == "riposo" && job.step == 2)
+         // Opaque top: without the see-through parts (VPX draws most of them with depth writing on, so a normal
+         // capture would put them in the opaque depth too; measured on the pilot table, 2026-12-03)
+         s_drawn.erase(std::remove_if(s_drawn.begin(), s_drawn.end(), [](IEditable* p) { return PartOpacity(p) < 0.999f; }), s_drawn.end());
       ApplyJobState(job);
       s_waitFrames = job.step < 0 ? WAIT_PROBE : WAIT_FRAMES;
       s_sphase = SPhase::Capturing;
@@ -2178,7 +3486,26 @@ static bool SaveSprite(const SpriteJob& job, bool allowEmpty)
       s_spritesJson["pezzi"] += e.str();
       return true;
    }
-   const int band = g_pplayer ? (int)((float)h * RenderView::GetPlayfieldTopBand(g_pplayer->m_ptable) + 0.5f) : 0;
+   if ((job.kind == "riposo" && job.step == 2) || job.kind == "trasparente")
+   {
+      // Transparency map inputs (D32F, whole screen, rows as fondo_profondita.bin): the opaque top of the rest layer, and
+      // each see-through part alone with its opacity
+      if (s_sDepthFormat != bgfx::TextureFormat::D32F)
+      {
+         PLOGE << "Export2D: depth for the transparency map in " << FormatName(s_sDepthFormat) << ", skipped";
+         return true;
+      }
+      const bool opaque = job.kind == "riposo";
+      const string file = opaque ? "sprite/pezzi/riposo_profondita_opaca.bin"s : "sprite/pezzi/trasparente_" + std::to_string(job.step) + ".bin";
+      WriteRaw(s_folder / file, s_sDepthData);
+      std::ostringstream e;
+      e << (s_spritesWritten["pezzi"]++ ? ",\n" : "") << "    {\"nome\": " << nlohmann::json(opaque ? "riposo"s : job.name).dump() << ", \"tipo\": \""
+        << (opaque ? "riposo_prof_opaca" : "trasparente_prof") << "\", \"passo\": " << job.step << ", \"valore\": " << job.value
+        << ", \"x\": 0, \"y\": 0, \"w\": " << w << ", \"h\": " << h << ", \"file\": \"" << file << "\", \"byte_pixel\": 4}";
+      s_spritesJson["pezzi"] += e.str();
+      return true;
+   }
+   const int band = g_pplayer ?(int)((float)h * RenderView::GetPlayfieldTopBand(g_pplayer->m_ptable) + 0.5f) : 0;
    const bool flipY = bgfx::getCaps()->originBottomLeft;
    // Pixels of the part = in front of the static prepass
    int x0 = w, y0 = h, x1 = -1, y1 = -1;
@@ -2192,7 +3519,7 @@ static bool SaveSprite(const SpriteJob& job, bool allowEmpty)
       {
          const size_t i = (size_t)y * w + x;
          bool inPart;
-         if (job.kind == "riposo")
+         if (job.kind == "riposo" || IsScriptKind(job.kind))
          {
             // Moving parts at rest: in front of the static table, or changing its color (transparent parts)
             const uint16_t* const a = reinterpret_cast<const uint16_t*>(s_sColorData.data() + i * 8);
@@ -2233,7 +3560,9 @@ static bool SaveSprite(const SpriteJob& job, bool allowEmpty)
             << " locked " << l->m_lockedByLS << " bulb " << l->m_d.m_BulbLight << " visible " << l->m_d.m_visible;
    }
    const string passo = PassoDi(job.kind);
-   const string file = "sprite/" + passo + "/" + job.name + "_" + std::to_string(job.step) + ".bin";
+   // rotation frames and swapped images of a script part have their own names (the «shown» image is name_1 too)
+   const string extra = job.kind == "script_rot" ? "_rot"s : job.kind == "script_img" ? "_img"s : ""s;
+   const string file = "sprite/" + passo + "/" + job.name + extra + "_" + std::to_string(job.step) + ".bin";
    int cw = 0, ch = 0;
    if (x1 >= x0)
    {
@@ -2378,6 +3707,206 @@ void OnFrameSubmitted(uint32_t frameIdx)
    }
    StartSpritePhase();
 #endif
+}
+
+
+// Side-by-side measurement for Pinball Editor 2D (VPX_MISURA2D=spec.json, 2026-11-28). VPX is only a black box here:
+// test shots are played in the real table and the results (numbers only) are written to a file, so the editor can set
+// its own engine by measuring, without using VPX code. Spec: {"uscita": file, "attesa_ms": ms before the first test,
+// "prove": [{"nome", "tipo": "palla"|"paletta", "x", "y", "z", "vx", "vy" (VPU and VPU/VPT), "paletta": name,
+// "premi_ms", "lascia_ms", "durata_ms", "passo_ms"}]}. Each test records ball position/speed or flipper angle.
+static int s_misura = -1;
+static nlohmann::json s_misSpec, s_misOut;
+static size_t s_misTest = 0;
+static uint32_t s_misStart = 0;
+static Ball* s_misBall = nullptr;
+static nlohmann::json s_misRec;
+static uint64_t s_misCaso = 0;   // VPX random state before the cycle of the current step (MeasureBeforeCycle)
+
+void MeasureBeforeCycle()
+{
+   if (s_misura == 1)
+      s_misCaso = mwc64x_state;
+}
+
+static FlipperMoverObject* MisFlipper(const string& name)
+{
+   for (HitObject* ho : g_pplayer->m_physics->GetHitObjects())
+      if (ho && ho->GetType() == eFlipper && ho->m_editable && ho->m_editable->GetName() == name)
+         return &static_cast<HitFlipper*>(ho)->m_flipperMover;
+   return nullptr;
+}
+
+// Spinner or gate of the test (angle and angular speed recorded like a flipper's)
+static void MisSwing(const string& name, SpinnerMoverObject*& sm, GateMoverObject*& gm)
+{
+   sm = nullptr;
+   gm = nullptr;
+   if (name.empty())
+      return;
+   for (HitObject* ho : g_pplayer->m_physics->GetHitObjects())
+      if (ho && ho->m_editable && ho->m_editable->GetName() == name)
+      {
+         if (ho->GetType() == eSpinner && dynamic_cast<HitSpinner*>(ho))
+            sm = &static_cast<HitSpinner*>(ho)->m_spinnerMover;
+         else if (ho->GetType() == eGate && dynamic_cast<HitGate*>(ho))
+            gm = &static_cast<HitGate*>(ho)->m_gateMover;
+      }
+}
+
+// Target of the test (2026-11-29): reset standing at the start, its dropped state and drop offset recorded
+static HitTarget* MisTarget(const string& name)
+{
+   if (name.empty())
+      return nullptr;
+   for (IEditable* part : g_pplayer->m_ptable->GetParts())
+      if (part->GetItemType() == eItemHitTarget && part->GetName() == name)
+         return static_cast<HitTarget*>(part);
+   return nullptr;
+}
+
+// Plunger of the test (pulled at "tira_ms", released at "lascia_ms", tip position recorded)
+static HitPlunger* MisPlunger(const string& name)
+{
+   if (name.empty())
+      return nullptr;
+   for (HitObject* ho : g_pplayer->m_physics->GetHitObjects())
+      if (ho && ho->GetType() == ePlunger && ho->m_editable && ho->m_editable->GetName() == name && dynamic_cast<HitPlunger*>(ho))
+         return static_cast<HitPlunger*>(ho);
+   return nullptr;
+}
+
+void MeasureStep()
+{
+   if (s_misura < 0)
+   {
+      const char* const v = std::getenv("VPX_MISURA2D");
+      s_misura = 0;
+      if (v && *v)
+      {
+         std::ifstream f(v);
+         s_misSpec = nlohmann::json::parse(f, nullptr, false);
+         s_misura = s_misSpec.is_object() ? 1 : 0;
+         s_misOut = { { "prove", nlohmann::json::array() } };
+         PLOGI << "Misura2D: " << (s_misura ? "spec loaded" : "spec unreadable") << " from " << v;
+      }
+   }
+   if (s_misura != 1 || !g_pplayer || !g_pplayer->m_physics)
+      return;
+   const uint32_t now = g_pplayer->m_time_msec;
+   const nlohmann::json& tests = s_misSpec["prove"];
+   if (now < s_misSpec.value("attesa_ms", 4000u))
+      return;
+   if (s_misTest >= tests.size())
+   {
+      std::ofstream f(s_misSpec.value("uscita", string("misura2d.json")), std::ios::trunc);
+      f << s_misOut.dump() << "\n";
+      PLOGI << "Misura2D: " << tests.size() << " tests written";
+      s_misura = 2;
+      g_pplayer->SetCloseState(Player::CS_CLOSE_APP);
+      return;
+   }
+   const nlohmann::json& t = tests[s_misTest];
+   const string fname = t.value("paletta", string());
+   FlipperMoverObject* const fm = fname.empty() ? nullptr : MisFlipper(fname);
+   SpinnerMoverObject* sm;
+   GateMoverObject* gm;
+   MisSwing(t.value("pezzo", string()), sm, gm);
+   HitPlunger* const hp = MisPlunger(t.value("molla", string()));
+   HitTarget* const tg = MisTarget(t.value("bersaglio", string()));
+   if (s_misStart == 0)
+   {
+      s_misStart = now;
+      s_misRec = { { "nome", t.value("nome", string()) }, { "tipo", t.value("tipo", string()) }, { "campioni", nlohmann::json::array() } };
+      if (t.value("tipo", string()) == "kicker")
+      {
+         // ball created inside a kicker of the table, then kicked with the numbers written in the table script
+         for (IEditable* part : g_pplayer->m_ptable->GetParts())
+            if (part->GetItemType() == eItemKicker && part->GetName() == t.value("kicker", string()))
+            {
+               IBall* ib = nullptr;
+               static_cast<Kicker*>(part)->CreateBall(&ib);
+               if (!g_pplayer->m_vball.empty())
+                  s_misBall = g_pplayer->m_vball.back();
+               if (ib)
+                  ib->Release();
+            }
+      }
+      if (tg)
+      {
+         tg->m_d.m_isDropped = false;
+         tg->SetAnimOffsetForExport2D(0.f);
+      }
+      if (t.value("tipo", string()) == "palla")
+         s_misBall = g_pplayer->CreateBall(t.value("x", 0.f), t.value("y", 0.f), t.value("z", 0.f), t.value("vx", 0.f), t.value("vy", 0.f), 0.f,
+            t.value("raggio", 25.f), t.value("massa", 1.f));
+      if (fm)
+         s_misRec["angolo_inizio"] = RADTOANG(fm->m_angleStart), s_misRec["angolo_fine"] = RADTOANG(fm->m_angleEnd);
+   }
+   const uint32_t el = now - s_misStart;
+   // random state before the cycle of this ms (el 0 = before the test: unused), as two 32 bit halves (JSON readers with
+   // doubles lose the low bits of a 64 bit number): the replay sets it before its own step el
+   if (el > 0)
+   {
+      if (!s_misRec.contains("caso"))
+         s_misRec["caso"] = nlohmann::json::array();
+      s_misRec["caso"].push_back({ el, (uint32_t)(s_misCaso >> 32), (uint32_t)(s_misCaso & 0xFFFFFFFFull) });
+   }
+   if (s_misBall && std::find(g_pplayer->m_vball.begin(), g_pplayer->m_vball.end(), s_misBall) == g_pplayer->m_vball.end())
+   {
+      s_misBall = nullptr; // removed by the table script (drain, kicker): the test ends here
+      s_misRec["tolta_dallo_script_ms"] = el;
+   }
+   if (fm && t.contains("premi_ms") && el >= t.value("premi_ms", 0u) && !s_misRec.contains("premuto_ms"))
+      fm->SetSolenoidState(true), s_misRec["premuto_ms"] = el;
+   if (fm && t.contains("lascia_ms") && el >= t.value("lascia_ms", 0u) && !s_misRec.contains("lasciato_ms"))
+      fm->SetSolenoidState(false), s_misRec["lasciato_ms"] = el;
+   if (hp && t.contains("tira_ms") && el >= t.value("tira_ms", 0u) && !s_misRec.contains("tirato_ms"))
+      static_cast<Plunger*>(hp->m_pplunger)->PullBack(), s_misRec["tirato_ms"] = el;
+   if (hp && t.contains("lascia_ms") && el >= t.value("lascia_ms", 0u) && !s_misRec.contains("lasciato_ms"))
+      static_cast<Plunger*>(hp->m_pplunger)->Fire(), s_misRec["lasciato_ms"] = el;
+   if (t.value("tipo", string()) == "kicker" && el >= t.value("calcio_ms", 300u) && !s_misRec.contains("calciato_ms"))
+   {
+      for (IEditable* part : g_pplayer->m_ptable->GetParts())
+         if (part->GetItemType() == eItemKicker && part->GetName() == t.value("kicker", string()))
+            static_cast<Kicker*>(part)->Kick(t.value("angolo", 0.f), t.value("forza", 10.f), t.value("inclinazione", 0.f));
+      s_misRec["calciato_ms"] = el;
+   }
+   if (el % std::max(1u, t.value("passo_ms", 5u)) == 0)
+   {
+      nlohmann::json c = { el };
+      if (s_misBall)
+      {
+         const vec3& p = s_misBall->GetPosition();
+         const vec3& v = s_misBall->GetVelocity();
+         c.push_back(p.x), c.push_back(p.y), c.push_back(p.z), c.push_back(v.x), c.push_back(v.y);
+      }
+      if (fm)
+         c.push_back(RADTOANG(fm->m_angleCur)), c.push_back(RADTOANG(fm->m_angleSpeed));
+      if (sm)
+         c.push_back(RADTOANG(sm->m_angle)), c.push_back(RADTOANG(sm->m_anglespeed));
+      if (gm)
+         c.push_back(RADTOANG(gm->m_angle)), c.push_back(RADTOANG(gm->m_anglespeed));
+      if (hp)
+         c.push_back(hp->m_plungerMover.m_pos), c.push_back(hp->m_plungerMover.m_speed);
+      if (tg)
+         c.push_back(tg->m_d.m_isDropped ? 1 : 0), c.push_back(tg->GetAnimOffset());
+      s_misRec["campioni"].push_back(c);
+   }
+   if (el >= t.value("durata_ms", 1000u))
+   {
+      if (fm)
+         fm->SetSolenoidState(false);
+      if (s_misBall)
+         g_pplayer->DestroyBall(s_misBall);
+      else if (t.value("tipo", string()) == "palla" && !s_misRec.contains("tolta_dallo_script_ms"))
+         s_misRec["tolta_dallo_script_ms"] = el;
+      s_misBall = nullptr;
+      s_misOut["prove"].push_back(s_misRec);
+      s_misStart = 0;
+      s_misTest++;
+      s_misSpec["attesa_ms"] = now + s_misSpec.value("pausa_ms", 400u); // flipper back at rest before the next test
+   }
 }
 
 }

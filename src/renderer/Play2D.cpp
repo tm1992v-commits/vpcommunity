@@ -44,7 +44,7 @@ static PinTable* s_table = nullptr;
 static int s_state = -1; // -1 not tried, 0 missing, 1 ready
 static Layer s_fondo, s_sopra, s_palla;
 static float s_soglia = 60.f; // Height (VPU) above which a ball is drawn over the 'sopra' layer
-static Layer s_atlas;
+static vector<Layer> s_atlas; // atlas pages (atlas.png, atlas_1.png...), each at most 2048 x 2048
 // Screen fit: the baked images keep their proportions on any screen (side or top/bottom bars), clip space scale
 static float s_fitX = 1.f, s_fitY = 1.f;
 // Screen layout of the export (play2d.json 'schermo'): embedded backglass / score view as parts (0..1) of the baked screen
@@ -65,7 +65,17 @@ struct Frame
 {
    float value, x, y, w, h, u0, v0, u1, v1;
    float bx = 0.f, by = 0.f; // ball frames: playfield position where the ball was baked
+   int page = 0;             // atlas page
+   // One sprite moved by the game (D-030): 1 = turned around the pivot (flippers), 2 = squeezed across the axis (spinners,
+   // gates). Pivot in baked pixels, screen sense of a growing angle, axis direction, thinnest squeeze seen from above
+   int mode = 0;
+   float px = 0.f, py = 0.f, sense = 1.f, ax = 1.f, ay = 0.f, smin = 0.02f;
 };
+static const Layer& Page(const Frame& f)
+{
+   static const Layer none;
+   return f.page >= 0 && f.page < (int)s_atlas.size() ? s_atlas[f.page] : none;
+}
 struct SpritePart
 {
    IEditable* part;
@@ -186,7 +196,14 @@ bool IsReady(PinTable* table)
          LoadLayer(s_fondo, folder / "fondo.png");
          LoadLayer(s_sopra, folder / "sopra.png");
          LoadLayer(s_palla, folder / "palla.png");
-         LoadLayer(s_atlas, folder / "atlas.png");
+         for (int k = 0; k < 64; k++)
+         {
+            const std::filesystem::path pg = folder / (k ? "atlas_" + std::to_string(k) + ".png" : "atlas.png"s);
+            if (!std::filesystem::exists(pg))
+               break;
+            s_atlas.emplace_back();
+            LoadLayer(s_atlas.back(), pg);
+         }
          try
          {
             std::ifstream f(folder / "play2d.json");
@@ -248,8 +265,28 @@ bool IsReady(PinTable* table)
                      continue;
                   SpritePart sp { found, jp.value("tipo", ""s), {} };
                   for (const auto& jf : jp["fotogrammi"])
-                     sp.frames.push_back({ jf.value("valore", 0.f), jf.value("x", 0.f), jf.value("y", 0.f), jf.value("w", 0.f), jf.value("h", 0.f), jf.value("u0", 0.f),
-                        jf.value("v0", 0.f), jf.value("u1", 0.f), jf.value("v1", 0.f), jf.value("bx", 0.f), jf.value("by", 0.f) });
+                  {
+                     Frame fr { jf.value("valore", 0.f), jf.value("x", 0.f), jf.value("y", 0.f), jf.value("w", 0.f), jf.value("h", 0.f), jf.value("u0", 0.f),
+                        jf.value("v0", 0.f), jf.value("u1", 0.f), jf.value("v1", 0.f), jf.value("bx", 0.f), jf.value("by", 0.f) };
+                     fr.page = jf.value("pagina", 0);
+                     const string mode = jf.value("modo", ""s);
+                     fr.mode = mode == "ruota" ? 1 : mode == "stringi" ? 2 : 0;
+                     if (fr.mode && jf.contains("perno") && jf["perno"].size() == 2)
+                     {
+                        fr.px = jf["perno"][0].get<float>();
+                        fr.py = jf["perno"][1].get<float>();
+                        fr.sense = jf.value("verso", 1.f);
+                        if (jf.contains("asse") && jf["asse"].size() == 2)
+                        {
+                           fr.ax = jf["asse"][0].get<float>();
+                           fr.ay = jf["asse"][1].get<float>();
+                        }
+                        fr.smin = jf.value("scala_min", 0.02f);
+                     }
+                     else
+                        fr.mode = 0;
+                     sp.frames.push_back(fr);
+                  }
                   if (!sp.frames.empty())
                      s_parts.push_back(std::move(sp));
                }
@@ -280,7 +317,10 @@ void Release()
    s_fondoCpu = nullptr;
    s_parts.clear();
    s_flashers.clear();
-   for (Layer* l : { &s_fondo, &s_sopra, &s_palla, &s_atlas })
+   vector<Layer*> layers { &s_fondo, &s_sopra, &s_palla };
+   for (Layer& l : s_atlas)
+      layers.push_back(&l);
+   for (Layer* l : layers)
    {
       if (l->tex && g_pplayer && g_pplayer->m_renderer)
          g_pplayer->m_renderer->m_renderDevice->m_texMan.UnloadTexture(l->tex);
@@ -288,6 +328,7 @@ void Release()
       l->tex = nullptr;
       l->sampler = nullptr;
    }
+   s_atlas.clear();
    s_state = -1;
    s_table = nullptr;
 }
@@ -332,7 +373,7 @@ static void DrawBall(RenderDevice* rd, const ModelViewProj& mvp, Ball* ball)
          for (const Frame& f : sp.frames)
             if (sqrf(f.bx - p.x) + sqrf(f.by - p.y) < sqrf(best->bx - p.x) + sqrf(best->by - p.y))
                best = &f;
-         DrawQuad(rd, s_atlas, c.x - rx, c.y - ry, c.x + rx, c.y + ry, best->u0, best->v0, best->u1, best->v1);
+         DrawQuad(rd, Page(*best), c.x - rx, c.y - ry, c.x + rx, c.y + ry, best->u0, best->v0, best->u1, best->v1);
          return;
       }
    DrawQuad(rd, s_palla, c.x - rx, c.y - ry, c.x + rx, c.y + ry);
@@ -582,6 +623,58 @@ static bool StatePartOverBall(const SpritePart& sp, const ModelViewProj& mvp)
    return false;
 }
 
+// One sprite moved by the game (D-030): its four corners (baked pixels) turned around the pivot (flippers) or squeezed
+// across the axis (spinners and gates: seen from above the plate gets thinner as it turns, then shows on the other side)
+static void DrawMovedSprite(RenderDevice* rd, const Frame& f, float value)
+{
+   const Layer& l = Page(f);
+   if (!l.sampler)
+      return;
+   const float cx[4] = { f.x + f.w, f.x, f.x + f.w, f.x }, cy[4] = { f.y, f.y, f.y + f.h, f.y + f.h }; // as DrawQuad: TR, TL, BR, BL
+   const float uu[4] = { f.u1, f.u0, f.u1, f.u0 }, vv[4] = { f.v0, f.v0, f.v1, f.v1 };
+   Vertex3D_NoTex2 v[4];
+   float s = 1.f, c = 1.f, k = 1.f;
+   if (f.mode == 1)
+   {
+      const float d = (value - f.value) * f.sense;
+      s = sinf(d);
+      c = cosf(d);
+   }
+   else
+   {
+      const float base = sinf(f.value);
+      k = fabsf(base) > 1e-3f ? sinf(value) / base : 1.f;
+      if (fabsf(k) < f.smin)
+         k = k < 0.f ? -f.smin : f.smin;
+   }
+   for (int i = 0; i < 4; i++)
+   {
+      const float dx = cx[i] - f.px, dy = cy[i] - f.py;
+      float x, y;
+      if (f.mode == 1)
+      {
+         x = f.px + dx * c - dy * s;
+         y = f.py + dx * s + dy * c;
+      }
+      else
+      {
+         const float t = dx * f.ax + dy * f.ay, n = -dx * f.ay + dy * f.ax; // along / across the axis
+         x = f.px + f.ax * t - f.ay * n * k;
+         y = f.py + f.ay * t + f.ax * n * k;
+      }
+      v[i] = { x / s_bakedW * 2.f - 1.f, 1.f - y / s_bakedH * 2.f, 0.f, 0.f, 0.f, 1.f, uu[i], vv[i] };
+   }
+   FitVerts(v, 4);
+   Shader* const sh = rd->m_DMDShader;
+   const vec4 white(1.f, 1.f, 1.f, 1.f);
+   sh->SetVector(ShaderUniform::vColor_Intensity, &white);
+   sh->SetTechnique(ShaderTechnique::basic_noDMD);
+   sh->SetTexture(ShaderUniform::tex_sprite, l.sampler, SamplerFilter::SF_BILINEAR, SamplerAddressMode::SA_CLAMP, SamplerAddressMode::SA_CLAMP);
+   sh->SetVector(ShaderUniform::glassArea, 0.f, 0.f, 1.f, 1.f);
+   sh->SetVector(ShaderUniform::glassPad, 0.f, 0.f, 0.f, 0.f);
+   rd->DrawTexturedQuad(sh, v, true, NextDepth());
+}
+
 // overBalls: second pass after the balls: flippers of a raised level with a ball passing under them, and parts drawn by
 // state that are in front of a ball
 static void DrawParts(RenderDevice* rd, const ModelViewProj& mvp, bool overBalls = false)
@@ -641,9 +734,27 @@ static void DrawParts(RenderDevice* rd, const ModelViewProj& mvp, bool overBalls
             best = &f;
       if (best->w <= 0.f)
          continue; // nothing to show in this state (target dropped)
+      if (best->mode)
+      {
+         // Test only (PLAY2D_PROVA_PEZZI): flippers, spinners and gates swing by themselves, to look at the moved sprites
+         static const bool swing = std::getenv("PLAY2D_PROVA_PEZZI") != nullptr;
+         if (swing)
+         {
+            const float w = 0.5f + 0.5f * sinf((float)s_logFrame * 0.05f);
+            if (sp.kind == "flipper")
+            {
+               const HitFlipper* const hf = static_cast<Flipper*>(sp.part)->GetHitFlipper();
+               value = hf->m_flipperMover.m_angleStart + (hf->m_flipperMover.m_angleEnd - hf->m_flipperMover.m_angleStart) * w;
+            }
+            else
+               value = (float)s_logFrame * 0.03f;
+         }
+         DrawMovedSprite(rd, *best, value);
+         continue;
+      }
       const float x0 = best->x / s_bakedW * 2.f - 1.f, x1 = (best->x + best->w) / s_bakedW * 2.f - 1.f;
       const float yTop = 1.f - best->y / s_bakedH * 2.f, yBot = 1.f - (best->y + best->h) / s_bakedH * 2.f;
-      DrawQuad(rd, s_atlas, x0, yBot, x1, yTop, best->u0, best->v0, best->u1, best->v1);
+      DrawQuad(rd, Page(*best), x0, yBot, x1, yTop, best->u0, best->v0, best->u1, best->v1);
    }
 }
 
@@ -654,18 +765,17 @@ static void DrawRestLayer(RenderDevice* rd)
       if (sp.kind == "riposo")
       {
          const Frame& fr = sp.frames[0];
-         DrawQuad(rd, s_atlas, fr.x / s_bakedW * 2.f - 1.f, 1.f - (fr.y + fr.h) / s_bakedH * 2.f, (fr.x + fr.w) / s_bakedW * 2.f - 1.f, 1.f - fr.y / s_bakedH * 2.f, fr.u0, fr.v0, fr.u1, fr.v1);
+         DrawQuad(rd, Page(fr), fr.x / s_bakedW * 2.f - 1.f, 1.f - (fr.y + fr.h) / s_bakedH * 2.f, (fr.x + fr.w) / s_bakedW * 2.f - 1.f, 1.f - fr.y / s_bakedH * 2.f, fr.u0, fr.v0, fr.u1, fr.v1);
       }
 }
 
 // Baked lights: additive images, scaled by the current light intensity given by VPX (same sequences, blinks and fades)
 static void DrawLights(RenderDevice* rd)
 {
-   if (!s_atlas.sampler)
+   if (s_atlas.empty())
       return;
    Shader* const sh = rd->m_DMDShader;
    sh->SetTechnique(ShaderTechnique::basic_noDMD);
-   sh->SetTexture(ShaderUniform::tex_sprite, s_atlas.sampler, SamplerFilter::SF_BILINEAR, SamplerAddressMode::SA_CLAMP, SamplerAddressMode::SA_CLAMP);
    sh->SetVector(ShaderUniform::glassArea, 0.f, 0.f, 1.f, 1.f);
    sh->SetVector(ShaderUniform::glassPad, 0.f, 0.f, 0.f, 0.f);
    rd->SetRenderState(RenderState::SRCBLEND, RenderState::SRC_ALPHA);
@@ -693,7 +803,9 @@ static void DrawLights(RenderDevice* rd)
       FitVerts(v, 4);
       const vec4 c(1.f, 1.f, 1.f, f);
       sh->SetTechnique(ShaderTechnique::basic_noDMD);
-      sh->SetTexture(ShaderUniform::tex_sprite, s_atlas.sampler, SamplerFilter::SF_BILINEAR, SamplerAddressMode::SA_CLAMP, SamplerAddressMode::SA_CLAMP);
+      if (!Page(fr).sampler)
+         continue;
+      sh->SetTexture(ShaderUniform::tex_sprite, Page(fr).sampler, SamplerFilter::SF_BILINEAR, SamplerAddressMode::SA_CLAMP, SamplerAddressMode::SA_CLAMP);
       sh->SetVector(ShaderUniform::glassArea, 0.f, 0.f, 1.f, 1.f);
       sh->SetVector(ShaderUniform::glassPad, 0.f, 0.f, 0.f, 0.f);
       sh->SetVector(ShaderUniform::vColor_Intensity, &c);

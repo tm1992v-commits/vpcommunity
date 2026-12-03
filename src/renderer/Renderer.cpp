@@ -1187,7 +1187,11 @@ void Renderer::DrawStatics()
    const bool isNoBackdrop = m_activeView->HasNoBackdrop() || ((m_render_mask & Renderer::REFLECTION_PASS) != 0);
    m_render_mask |= Renderer::STATIC_ONLY;
    for (auto renderable : g_pplayer->m_ptable->GetParts())
+   {
+      if (Export2D::SkipPart(renderable)) // Export2D baking: parts above the glass (VR room...) are not baked
+         continue;
       RenderItem(renderable, isNoBackdrop);
+   }
    m_render_mask = mask;
 }
 

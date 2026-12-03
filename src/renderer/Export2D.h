@@ -17,6 +17,12 @@ namespace Export2D
 {
    // True when VPX_EXPORT2D is set (read once)
    bool IsEnabled();
+
+   // Side-by-side measurement for Pinball Editor 2D (VPX_MISURA2D): called after each physics step (logic thread)
+   void MeasureStep();
+   // Measurement mode: called right before the movers and the ball cycle of each physics step (after the timers): keeps
+   // the state of the VPX random generator, written for each ms of a test ("caso"), so a replay makes the same choices
+   void MeasureBeforeCycle();
    const std::filesystem::path& GetOutputFolder();
 
    // Fingerprints of the parts for the asset register, taken at the start of the session before the script runs

@@ -1,6 +1,7 @@
 // license:GPLv3+
 
 #include "core/stdafx.h"
+#include "renderer/Export2D.h"
 
 #include <iomanip>
 
@@ -596,6 +597,7 @@ void PhysicsEngine::UpdatePhysics(uint64_t targetTimeUs)
       if (g_pplayer)
          g_pplayer->m_pininput.PlayNudgeRumble(cabinetAcceleration);
 
+      Export2D::MeasureBeforeCycle(); // Pinball Editor 2D measurement mode: random state of this step (does nothing otherwise)
       for (size_t i = 0; i < m_vmover.size(); i++)
          m_vmover[i]->UpdateVelocities();      // always on integral physics frame boundary (spinner, gate, flipper, plunger, ball)
 
@@ -605,6 +607,7 @@ void PhysicsEngine::UpdatePhysics(uint64_t targetTimeUs)
       // Store new position of balls for ball trails
       for (HitBall *const ball : m_vballs)
          ball->OnPhysicStepProcessed(m_time_msec);
+      Export2D::MeasureStep(); // Pinball Editor 2D measurement mode (VPX_MISURA2D), does nothing otherwise
 
       //PLOGD << "PT: " << physics_diff_time << ' ' << physics_to_graphic_diff_time << ' ' << (uint32_t)(m_curPhysicsFrameTime/1000) << ' ' << (uint32_t)(initial_time_usec/1000) << ' ' << cur_time_msec;
 

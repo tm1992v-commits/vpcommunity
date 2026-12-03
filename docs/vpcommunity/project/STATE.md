@@ -38,7 +38,8 @@ while VPX physics and table script stay unchanged.
 - `scripts/vpcommunity/raspberry/build_rpi.sh`: written, never run.
 - Windows: the Export 2D menu uses POSIX shell commands.
 - Automated tests for Export2D/Play2D: only the plain logic of the weight summary (`tests/misc/test-export2d-weight.cpp`); the baking itself has none.
-- The newer local Export2D (hidden-at-start script parts, `editor2d.json`, manifest) is still not published; the fix that keeps the layer above the ball (`sopra.png`) under script parts hidden at start exists only there (this fork does not bake those parts).
+- The newer Export2D (script parts also hidden at start, `editor2d.json`, manifest, transparency map) was ported on 2026-12-03: Linux build OK; the VPX example table (`assets/exampleTable.vpz`) bakes and exports (137 images of 74 parts, `trasparenza.bin`, `distanza_opaca.bin`, `pacchetto.json`, table properties 89); not yet tried in Play2D on a screen or on Android.
+- `vpx-test` (Linux, `--test-case-exclude="*[render]*"`): 236 passed, 3 failed; the same 3 fail with the code before the port (JPEG quality estimate in the table audit, flipper end cap contact, AreaLayout NaN sizes): not caused by Export2D, to be checked upstream.
 
 ## Planned
 See ROADMAP.md "To do" and "Long term". The "Record" step is only partly present: `TrackMovingPrimitives()` in

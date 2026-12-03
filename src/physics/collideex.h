@@ -62,6 +62,10 @@ public:
 
    void DrawUI(std::function<Vertex2D(Vertex3Ds)> project, ImDrawList* drawList, bool fill) const override;
 
+   const Vertex3Ds* GetVertices() const { return m_rgv; } // Export2D
+   int GetVertexCount() const { return m_cvertex; }
+   const Vertex3Ds& GetNormal() const { return m_normal; }
+
 private:
    Vertex3Ds *m_rgv;
    Vertex3Ds m_normal;
@@ -326,6 +330,9 @@ public:
    void CalcHitBBox() override { } // already done in constructor
 
    void DrawUI(std::function<Vertex2D(Vertex3Ds)> project, ImDrawList* drawList, bool fill) const override;
+
+   const Vertex3Ds& GetV1() const { return m_v1; } // Export2D: wire ends
+   const Vertex3Ds& GetV2() const { return m_v2; }
 
 private:
    Matrix3 m_matrix;
